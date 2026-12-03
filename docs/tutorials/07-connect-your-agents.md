@@ -16,12 +16,40 @@ claude mcp add docplane --transport http http://localhost:8049/mcp \
   --header "Authorization: Bearer $MCP_API_KEY"
 ```
 
+### Or run it locally, one OS user per token
+
+When each person or agent on a machine must act as its own principal (a scoped
+contributor, say), run the server as that OS user over stdio instead. It opens
+no port, needs no `MCP_API_KEY`, and reads the user's own token from a file:
+
+```bash
+# as the user, once: the token file is that user's, mode 0600 (0400 also accepted)
+install -d -m 0700 ~/.config/docplane
+#   ...write the issued token to ~/.config/docplane/token without echoing it...
+chmod 600 ~/.config/docplane/token
+
+claude mcp add docplane --scope user -- \
+  env DOCPLANE_API_URL=https://docs.example.internal \
+      DOCPLANE_TOKEN_FILE="$HOME/.config/docplane/token" \
+      DOCPLANE_CA_FILE=/usr/local/share/ca-certificates/example-internal-ca.crt \
+  /opt/docplane-mcp/venv/bin/python /opt/docplane-mcp/mcp/server.py --transport stdio
+```
+
+The server refuses to start when the token file is a symlink, belongs to another
+user or is readable by group or others; when both `DOCPLANE_TOKEN` and
+`DOCPLANE_TOKEN_FILE` are set; and when a remote `DOCPLANE_API_URL` is not https.
+The token travels only in the `Authorization` header. The MCP client's
+configuration holds the file's path, never the token. Every write is attributed
+to the token's principal, and the API enforces that principal's scope.
+
 ### The tools
 
 | Domain | Tools |
 | --- | --- |
 | know | `search_docs`, `read_doc`, `read_doc_outline`, `read_doc_section`, `patch_doc`, `list_docs`, `write_doc`, `archive_doc`, `know_classify_doc`, `resolve_concept` |
-| work | `work_capture`, `work_inbox`, `work_triage`, `work_promote`, `work_list`, `work_get`, `work_note`, `work_transition`, `work_link`, `work_dispositions` |
+| work | `work_capture`, `work_inbox`, `work_triage`, `work_promote`, `work_list`, `work_get`, `work_brief`, `work_update`, `work_note`, `work_transition`, `work_link`, `work_dispositions` |
+
+`work_brief` returns an initiative's named items and a `context_token`; `work_update` records item changes against that token with a caller-supplied UUID idempotency key (a stale token is refused with `WORK_CONTEXT_STALE`: read the brief again). Refusals return the API's status and error code, never the submitted text.
 
 `patch_doc` is the preferred small-edit path: read an outline or section, retain its revision, then submit exact replacements. Ambiguous anchors and concurrent updates fail closed. `write_doc` creates pages or deliberately replaces a complete page; replacing an existing page requires the revision from the caller's earlier read. Both use the governed change → operation → validate → publish flow. `resolve_concept` answers "where does X live?" so agents stop guessing paths.
 
