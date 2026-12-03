@@ -17,6 +17,11 @@ Rules:
 
 * ``currency_amount``: a number next to a currency symbol or an ISO 4217 code,
   either side (``£12``, ``12.50 EUR``, ``USD 1,200``).
+* ``decimal_amount``: a number with thousands grouping and exactly two
+  decimals, no currency needed (``12,345.67``, ``12.345,67``, ``12 345,67``,
+  ``1'234.56``). The decimal separator must differ from the grouping one.
+  Grouped counts without decimals (``13 143``), plain decimals (``12.34``),
+  versions, dates, addresses, SHAs and UUIDs pass.
 * ``iban``: two letters, two check digits and 11-30 alphanumerics, optionally
   grouped by spaces, passing the ISO 13616 mod-97 check.
 * ``bic``: an 8 or 11 character BIC with a valid country code, refused when it
@@ -57,6 +62,14 @@ _CURRENCY = re.compile(
     rf"|(?<![\w.]){_NUM}\s?[{_SYMBOLS}]"
     rf"|\b(?:{_ISO})\s?-?{_NUM}(?![\w])"
     rf"|(?<![\w.]){_NUM}\s?(?:{_ISO})\b"
+)
+# Grouping by comma (decimal point), by dot (decimal comma), or by space,
+# no-break space, narrow no-break space or apostrophe (either decimal mark);
+# exactly two decimals, not followed by another digit or a further group.
+_DECIMAL_AMOUNT = re.compile(
+    r"(?<![\w.,'\u00a0\u202f])\d{1,3}"
+    r"(?:(?:,\d{3})+\.\d{2}|(?:\.\d{3})+,\d{2}|(?:[ \u00a0\u202f']\d{3})+[.,]\d{2})"
+    r"(?![\w]|[.,]\d)"
 )
 _IBAN_CANDIDATE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,34}")
 _BIC = re.compile(r"\b[A-Z]{4}([A-Z]{2})([A-Z0-9]{2})([A-Z0-9]{3})?\b")
@@ -137,6 +150,8 @@ def financial_rule(text: str) -> str | None:
         return None
     if _CURRENCY.search(text):
         return "currency_amount"
+    if _DECIMAL_AMOUNT.search(text):
+        return "decimal_amount"
     if _has_iban(text):
         return "iban"
     if _has_card(text):
