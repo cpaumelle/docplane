@@ -26,6 +26,7 @@ from app.agent_models import (
 from app.db import get_conn
 from app.event_store import append_event
 from app.publication import change_view, publish_change, validate_change
+from app.write_scope import require_change_author, require_scoped_page_path
 
 router = APIRouter(tags=["docplane-agent-shortcuts"])
 
@@ -184,6 +185,7 @@ def replace_page(
             },
         )
     path, workspace_key = row
+    require_scoped_page_path(principal, path)
 
     change = create_change(
         ChangeCreate(
@@ -255,6 +257,7 @@ def patch_page(
             "remedy": "Resolve or search for the page again before preparing the patch.",
         })
     path, workspace_key = row
+    require_scoped_page_path(principal, path)
     change = create_change(
         ChangeCreate(title=f"Patch {path}", purpose=request.purpose, workspace_key=workspace_key),
         idempotency_key=change_key,
@@ -296,6 +299,7 @@ def abandon_change(
     """Close a draft or validated change without publishing it."""
     key = _child_key(_required_idempotency(idempotency_key), "abandon")
     with get_conn() as conn:
+        require_change_author(conn, principal, str(change_id))
         change = change_view(conn, str(change_id))
         if change["status"] == "PUBLISHED":
             raise HTTPException(

@@ -1,10 +1,11 @@
 """Single supported ASGI assembly for DocPlane."""
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, Depends, FastAPI
 
 from app.agent_access_api import router as agent_access_router
 from app.agent_api import router as monolithic_agent_router
 from app.agent_contract_api import REPLACED_AGENT_PATHS, install_agent_contract, router as agent_contract_router
 from app.agent_shortcuts_api import router as agent_shortcuts_router
+from app.content_guard import enforce_content_guard
 from app.enhanced_discovery_api import DISCOVERY_PATH, router as enhanced_discovery_router
 from app.event_api import router as event_router
 from app.http_semantics import HeadAsGetMiddleware
@@ -35,6 +36,9 @@ app = FastAPI(
     title="DocPlane",
     version="1.0.0",
     description=("Documentation control plane with switchable managed/private-fabric admission, uniform contributor access, revision-bound direct publication, durable audit history and certified releases."),
+    # Runs before every route's own dependencies; a no-op unless the caller is a
+    # principal with a content guard (app.content_guard).
+    dependencies=[Depends(enforce_content_guard)],
 )
 app.add_middleware(HeadAsGetMiddleware)
 app.include_router(system_router)

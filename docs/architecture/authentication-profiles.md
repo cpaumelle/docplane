@@ -59,6 +59,50 @@ Neither gate is sufficient alone. Direct access to docs-api cannot self-issue, e
 
 Keep the direct docs-api port loopback-only or otherwise unreachable from untrusted networks. Enabling `private_fabric` on a publicly reachable routed hostname grants any reachable client the ability to mint a short-lived contributor credential.
 
+## Scoped contributors
+
+A principal issued through `POST /api/v1/bootstrap/principals` with a `write_scope` is a
+`SCOPED_CONTRIBUTOR` (kind `AGENT` or `AUTOMATION`). It reads everything a contributor reads and
+writes only what its scope names. docs-api enforces this; the client cannot widen it.
+
+```json
+{"display_name": "notes-writer", "principal_kind": "AGENT",
+ "write_scope": {"work_write": true, "page_path_prefixes": ["team-notes/"],
+                 "content_guard": "FINANCIAL_IDENTIFIERS"}}
+```
+
+- **`work_write`** allows WORK item updates (`POST /initiatives/{id}/updates`), activities
+  (`POST /initiatives/{id}/activities`) and new captures (`POST /work/captures`). Creating
+  initiatives, transitions, dispositions, links and capture triage stay with full contributors.
+- **`page_path_prefixes`** (each a safe relative directory ending in `/`) allow the page
+  authoring routes: changes, their operations, validate, publish and abandon, and the one-call
+  `replace` and `patch`. Only content edits are allowed (`CREATE_PAGE`, `REPLACE_DOCUMENT`,
+  `PATCH_TEXT`, `REPLACE_SECTION`, `INSERT_BEFORE_HEADING`, `INSERT_AFTER_HEADING`), every target
+  path must lie under a prefix, and the change must be the principal's own. The path checks run
+  when an operation is added and again over the whole change at validate and publish.
+- Every other write returns `403 PRINCIPAL_WRITE_SCOPE_DENIED`,
+  `PRINCIPAL_PAGE_PATH_SCOPE_DENIED`, `PRINCIPAL_CHANGE_OPERATION_DENIED` or
+  `PRINCIPAL_CHANGE_SCOPE_DENIED`. A scoped contributor without a scope row writes nothing.
+- Writes are attributed to the principal like any contributor's: WORK activity authors, change
+  authors and the event ledger carry its `principal_id`. `GET /api/v1/me` reports
+  `authorization_mode` and `write_scope`.
+
+### Content guard
+
+`content_guard: FINANCIAL_IDENTIFIERS` scans every write request from the principal before the
+route runs: every JSON string, object keys included, and every query value. A match refuses the
+request with `422 CONTENT_GUARD_REFUSED`, naming the guard, the `rule` and the JSON pointer of
+the field. The matched text is never returned, logged or stored, and nothing from the request is
+written. Rules: `currency_amount` (a number beside a currency symbol or ISO 4217 code),
+`iban` (mod-97 valid), `card_number` (Luhn valid), `sort_code` (`NN-NN-NN`, or six digits
+labelled as a sort code), `account_number` (six to ten digits labelled as an account) and `bic`
+(valid country code, with a digit in the location or branch part, or labelled BIC/SWIFT).
+
+The guard is conservative on purpose: it refuses some non-financial text (a shell `$1` reads as
+a dollar amount) rather than pass a real value. Counts, sizes, dates, versions, revisions,
+hashes, UUIDs and addresses pass. It is a backstop for a writer that must never publish such
+values, not a data-loss-prevention system: it cannot recognise a value written in words.
+
 ## Configuration
 
 ```dotenv
