@@ -1,6 +1,7 @@
 """Named-principal authentication for DocPlane.
 
-Every active principal is a contributor. Workspaces classify state and never
+Every active principal is a contributor, optionally narrowed by a server-enforced
+scope (SCOPED_AUTOMATION, WORK_COLLABORATOR, SCOPED_CONTRIBUTOR). Workspaces classify state and never
 partition authoring rights. The bootstrap credential exists only to issue or
 revoke named principals.
 """
@@ -37,6 +38,18 @@ class ArtifactScope:
 
 
 @dataclass(frozen=True)
+class WriteScope:
+    """Write scope of a SCOPED_CONTRIBUTOR principal (reads are unrestricted)."""
+    work_write: bool
+    page_path_prefixes: tuple[str, ...]
+    content_guard: str | None
+
+
+# A SCOPED_CONTRIBUTOR with no scope row may write nothing.
+NO_WRITE_SCOPE = WriteScope(work_write=False, page_path_prefixes=(), content_guard=None)
+
+
+@dataclass(frozen=True)
 class Principal:
     principal_id: str
     principal_kind: str
@@ -44,6 +57,7 @@ class Principal:
     token_id: str
     artifact_scopes: tuple[ArtifactScope, ...] | None = None
     authorization_mode: str = 'CONTRIBUTOR'
+    write_scope: WriteScope | None = None
 
     @property
     def role(self) -> str:
@@ -107,9 +121,21 @@ def authenticate(authorization: str | None) -> Principal:
                 (row[0],),
             )
             scope_rows = cur.fetchall()
+            write_row = None
+            if row[7] == "SCOPED_CONTRIBUTOR":
+                cur.execute(
+                    """
+                    SELECT work_write, page_path_prefixes, content_guard
+                      FROM docplane.principal_write_scopes
+                     WHERE principal_id = %s
+                    """,
+                    (row[0],),
+                )
+                write_row = cur.fetchone()
             conn.commit()
         else:
             scope_rows = []
+            write_row = None
     if row is None:
         raise HTTPException(
             status_code=401,
@@ -133,6 +159,13 @@ def authenticate(authorization: str | None) -> Principal:
         if authorization_mode == "SCOPED_AUTOMATION"
         else None
     )
+    write_scope = None
+    if authorization_mode == "SCOPED_CONTRIBUTOR":
+        write_scope = (
+            WriteScope(bool(write_row[0]), tuple(write_row[1] or ()), write_row[2])
+            if write_row is not None
+            else NO_WRITE_SCOPE
+        )
     return Principal(
         principal_id=principal_id,
         principal_kind=kind,
@@ -140,6 +173,7 @@ def authenticate(authorization: str | None) -> Principal:
         token_id=token_id,
         artifact_scopes=scopes,
         authorization_mode=authorization_mode,
+        write_scope=write_scope,
     )
 
 
@@ -167,6 +201,39 @@ def _scoped_write_route_allowed(request: Request) -> bool:
     return method in {"GET", "HEAD", "OPTIONS"}
 
 
+_UUID = r"[0-9a-fA-F-]+"
+# WORK contributions a SCOPED_CONTRIBUTOR with work_write may make: named item
+# updates, activities and new captures. Initiative creation, transitions,
+# dispositions, links and capture triage stay with full contributors.
+_WORK_WRITE_ROUTES = (
+    rf"/api/v1/initiatives/{_UUID}/updates",
+    rf"/api/v1/initiatives/{_UUID}/activities",
+    r"/api/v1/work/captures",
+)
+# Page authoring routes. The target path of every operation is checked against
+# the principal's prefixes when the operation is added and again at validate
+# and publish (app.write_scope).
+_PAGE_WRITE_ROUTES = (
+    r"/api/v1/changes",
+    rf"/api/v1/changes/{_UUID}/(?:operations|validate|publish|abandon)",
+    rf"/api/v1/pages/{_UUID}/(?:replace|patch)",
+)
+
+
+def scoped_contributor_route_allowed(request: Request, scope: WriteScope) -> bool:
+    method = request.method.upper()
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return True
+    if method != "POST":
+        return False
+    path = request.url.path
+    if scope.work_write and any(re.fullmatch(p, path) for p in _WORK_WRITE_ROUTES):
+        return True
+    if scope.page_path_prefixes and any(re.fullmatch(p, path) for p in _PAGE_WRITE_ROUTES):
+        return True
+    return False
+
+
 def require_contributor(
     request: Request,
     authorization: str | None = Header(default=None, include_in_schema=False),
@@ -182,6 +249,10 @@ def require_contributor(
             status_code=403,
             detail={"code": "PRINCIPAL_WRITE_SCOPE_DENIED"},
         )
+    if principal.authorization_mode == "SCOPED_CONTRIBUTOR" and not scoped_contributor_route_allowed(
+        request, principal.write_scope or NO_WRITE_SCOPE
+    ):
+        raise HTTPException(status_code=403, detail={"code": "PRINCIPAL_WRITE_SCOPE_DENIED"})
     return principal
 
 

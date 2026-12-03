@@ -27,6 +27,7 @@ from app.markdown_sections import find_section
 from app.runtime import deploy_current_state, state_identity
 from app.text_patch import apply_text_patch
 from app.trust_models import CRITICALITY_VALUES
+from app.write_scope import require_scoped_change
 from migration.links import plan_rewrites, plan_source_move
 
 _PATH_RE = re.compile(r"^[a-z0-9/_-]+\.md$")
@@ -669,6 +670,7 @@ def validate_change(change_id: UUID | str, principal: Principal) -> dict[str, An
         if change["status"] in {"PUBLISHED", "ABANDONED"}:
             raise HTTPException(status_code=409, detail={"code": "CHANGE_NOT_MUTABLE", "status": change["status"]})
         operations = _load_operations(conn, str(change_id))
+        require_scoped_change(conn, principal, str(change_id), operations)
         evaluation = evaluate_change(conn, change, operations)
         summary = {key: evaluation[key] for key in ("passed", "errors", "warnings", "operations_checked", "operations_accepted", "base_state_identity", "candidate_identity", "validated_at", "contract_version")}
         preview = {
@@ -747,6 +749,7 @@ def publish_change(change_id: UUID | str, principal: Principal) -> dict[str, Any
         if change["status"] == "ABANDONED":
             raise HTTPException(status_code=409, detail={"code": "CHANGE_ABANDONED"})
         operations = _load_operations(conn, change_id)
+        require_scoped_change(conn, principal, change_id, operations)
         evaluation = evaluate_change(conn, change, operations, lock=True, acting_principal_id=str(principal.principal_id))
         if not evaluation["passed"]:
             summary = {key: evaluation[key] for key in ("passed", "errors", "warnings", "operations_checked", "operations_accepted", "base_state_identity", "candidate_identity", "validated_at", "contract_version")}
