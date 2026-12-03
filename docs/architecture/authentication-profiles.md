@@ -59,6 +59,29 @@ Neither gate is sufficient alone. Direct access to docs-api cannot self-issue, e
 
 Keep the direct docs-api port loopback-only or otherwise unreachable from untrusted networks. Enabling `private_fabric` on a publicly reachable routed hostname grants any reachable client the ability to mint a short-lived contributor credential.
 
+### Narrowing self-issue admission
+
+Reachability can be wider than the set of callers that should self-issue: for example a host on the fabric that runs agents with their own credentials, or a site's public address that the reverse proxy also admits. A deployment can narrow admission without changing the rest of the front.
+
+The front's self-issue route includes every `*.conf` file in `/etc/nginx/docplane/self-issue-admission.d/`. With nothing mounted there, admission is unchanged. Mount a directory read-only on the `docs-web` service, in the deployment's own compose override, with a file of nginx `realip` and `access` directives:
+
+```nginx
+set_real_ip_from 172.23.0.1;   # the routed proxy, as the front sees it
+real_ip_header   X-Forwarded-For;
+real_ip_recursive off;          # the LAST hop only
+deny  10.20.0.5;                # a host that must not self-issue
+allow 10.0.0.0/8;               # the fabric
+deny  all;
+```
+
+- **The client is the last `X-Forwarded-For` hop,** which the routed proxy appends from its TCP peer. Trust only the proxy's address, and keep `real_ip_recursive off`: a proxy that trusts client-written forwarding headers passes earlier hops through, and those can be forged.
+- **The policy also corrects the source evidence.** The front sends the client it determined as `X-DocPlane-Source-IP` and `X-Forwarded-For`, so the stored source fingerprint and the per-source rate limits apply to each client, not to the proxy.
+- **It fails closed.** If the proxy reaches the front from an address the policy does not trust, every caller is seen as the proxy and `deny all` refuses self-issue until the policy is corrected.
+- **Refusal comes before the method check,** so a `GET` probe returns 403 to a refused caller and 405 to an admitted one, without minting a credential.
+- After changing a mounted policy, run `nginx -t` and `nginx -s reload` in the `docs-web` container.
+
+`scripts/tests/test_front_self_issue_admission.sh` exercises the route with and without a policy, using real containers.
+
 ## Configuration
 
 ```dotenv
