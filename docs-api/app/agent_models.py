@@ -8,6 +8,19 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.model_models import GeneratedOwnershipPlan
 
 
+def _safe_page_prefix(value: str | None) -> str | None:
+    if value is None:
+        return value
+    parts = value.rstrip("/").split("/")
+    if (
+        value.startswith("/") or not value.endswith("/") or "//" in value
+        or any(not part or part in {".", ".."} for part in parts)
+        or any(not part.isascii() or not all(char.isalnum() or char in "_.-" for char in part) for part in parts)
+    ):
+        raise ValueError("page_path_prefix must be a safe relative directory ending in '/'")
+    return value
+
+
 class PrincipalArtifactScope(BaseModel):
     artifact_key: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,126}$")
     operation: Literal["GENERATE", "OBSERVE"]
@@ -18,16 +31,7 @@ class PrincipalArtifactScope(BaseModel):
     @field_validator("page_path_prefix")
     @classmethod
     def safe_page_prefix(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-        parts = value.rstrip("/").split("/")
-        if (
-            value.startswith("/") or not value.endswith("/") or "//" in value
-            or any(not part or part in {".", ".."} for part in parts)
-            or any(not part.isascii() or not all(char.isalnum() or char in "_.-" for char in part) for part in parts)
-        ):
-            raise ValueError("page_path_prefix must be a safe relative directory ending in '/'")
-        return value
+        return _safe_page_prefix(value)
 
     @model_validator(mode="after")
     def operation_fields(self):
@@ -39,6 +43,28 @@ class PrincipalArtifactScope(BaseModel):
         return self
 
 
+class PrincipalWriteScope(BaseModel):
+    """Opt-in SCOPED_CONTRIBUTOR authorization: read everything, write only here."""
+    work_write: bool = False
+    page_path_prefixes: list[str] = Field(default_factory=list, max_length=32)
+    content_guard: Literal["FINANCIAL_IDENTIFIERS"] | None = None
+
+    @field_validator("page_path_prefixes")
+    @classmethod
+    def safe_prefixes(cls, values: list[str]) -> list[str]:
+        for value in values:
+            _safe_page_prefix(value)
+        if len(set(values)) != len(values):
+            raise ValueError("page_path_prefixes must be unique")
+        return values
+
+    @model_validator(mode="after")
+    def grants_something(self):
+        if not self.work_write and not self.page_path_prefixes:
+            raise ValueError("write_scope must grant work_write or at least one page_path_prefix")
+        return self
+
+
 class PrincipalCreate(BaseModel):
     display_name: str = Field(min_length=1, max_length=200)
     principal_kind: Literal["HUMAN", "AGENT", "AUTOMATION"] = "HUMAN"
@@ -47,9 +73,15 @@ class PrincipalCreate(BaseModel):
     # Omitted means the existing full contributor role. Supplying scopes opts
     # the principal into server-enforced, artifact-bound write authorization.
     artifact_scopes: list[PrincipalArtifactScope] | None = Field(default=None, min_length=1, max_length=32)
+    # Supplying a write scope makes the principal a SCOPED_CONTRIBUTOR.
+    write_scope: PrincipalWriteScope | None = None
 
     @model_validator(mode="after")
     def scopes_require_automation(self):
+        if self.write_scope is not None and self.artifact_scopes is not None:
+            raise ValueError("write_scope and artifact_scopes are mutually exclusive")
+        if self.write_scope is not None and self.principal_kind not in {"AGENT", "AUTOMATION"}:
+            raise ValueError("write_scope is only valid for AGENT or AUTOMATION principals")
         if self.artifact_scopes is not None and self.principal_kind != "AUTOMATION":
             raise ValueError("artifact_scopes are only valid for AUTOMATION principals")
         if self.artifact_scopes is not None:

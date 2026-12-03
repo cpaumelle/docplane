@@ -37,6 +37,7 @@ from app.event_store import append_event
 from app.mutation_receipts import receipt_digest
 from app.markdown_sections import find_section, outline, summary
 from app.publication import change_view, publish_change, validate_change
+from app.write_scope import is_scoped_contributor, require_change_author, require_scoped_operation
 from app.runtime import certification_status, deploy_current_state
 from app.principal_scopes import (
     require_change_scope,
@@ -120,6 +121,23 @@ def discovery() -> dict[str, Any]:
     }
 
 
+def _authorization_mode(principal: Principal) -> str:
+    if principal.authorization_mode == "SCOPED_CONTRIBUTOR":
+        return "SCOPED_CONTRIBUTOR"
+    return "SCOPED_AUTOMATION" if principal.artifact_scopes is not None else "CONTRIBUTOR"
+
+
+def _write_scope_view(principal: Principal) -> dict[str, Any] | None:
+    scope = principal.write_scope
+    if scope is None:
+        return None
+    return {
+        "work_write": scope.work_write,
+        "page_path_prefixes": list(scope.page_path_prefixes),
+        "content_guard": scope.content_guard,
+    }
+
+
 @router.get("/api/v1/capabilities")
 def capabilities(principal: Principal = Depends(require_contributor)) -> dict[str, Any]:
     return {
@@ -129,7 +147,8 @@ def capabilities(principal: Principal = Depends(require_contributor)) -> dict[st
             "display_name": principal.display_name,
             "principal_kind": principal.principal_kind,
             "role": "CONTRIBUTOR",
-            "authorization_mode": "SCOPED_AUTOMATION" if principal.artifact_scopes is not None else "CONTRIBUTOR",
+            "authorization_mode": _authorization_mode(principal),
+            "write_scope": _write_scope_view(principal),
             "artifact_scopes": [
                 {
                     "artifact_key": scope.artifact_key,
@@ -162,7 +181,8 @@ def me(principal: Principal = Depends(require_contributor)) -> dict[str, Any]:
         "display_name": principal.display_name,
         "principal_kind": principal.principal_kind,
         "role": "CONTRIBUTOR",
-        "authorization_mode": "SCOPED_AUTOMATION" if principal.artifact_scopes is not None else "CONTRIBUTOR",
+        "authorization_mode": _authorization_mode(principal),
+            "write_scope": _write_scope_view(principal),
         "artifact_scopes": [
             {
                 "artifact_key": scope.artifact_key,
@@ -226,10 +246,25 @@ def create_principal(
             """,
             (
                 request.principal_kind, request.display_name.strip(), _json(request.metadata),
-                "SCOPED_AUTOMATION" if request.artifact_scopes is not None else "CONTRIBUTOR",
+                "SCOPED_AUTOMATION" if request.artifact_scopes is not None
+                else "SCOPED_CONTRIBUTOR" if request.write_scope is not None
+                else "CONTRIBUTOR",
             ),
         )
         principal_id = cur.fetchone()[0]
+        if request.write_scope is not None:
+            cur.execute(
+                """
+                INSERT INTO docplane.principal_write_scopes
+                    (principal_id, work_write, page_path_prefixes, content_guard)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (
+                    principal_id, request.write_scope.work_write,
+                    list(request.write_scope.page_path_prefixes),
+                    request.write_scope.content_guard,
+                ),
+            )
         for scope in request.artifact_scopes or []:
             cur.execute(
                 """
@@ -888,6 +923,8 @@ def create_change(
             )
         elif principal.artifact_scopes is not None:
             raise HTTPException(status_code=403, detail={"code": "PRINCIPAL_CHANGE_SCOPE_DENIED"})
+        if request.generated_ownership_plan is not None and is_scoped_contributor(principal):
+            raise HTTPException(status_code=403, detail={"code": "PRINCIPAL_CHANGE_SCOPE_DENIED"})
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM docplane.workspaces WHERE workspace_key = %s", (request.workspace_key,))
         if cur.fetchone() is None:
@@ -953,6 +990,12 @@ def add_operation(
     with get_conn() as conn:
         require_page_operation_scope(
             conn, principal, str(change_id), request.operation_type,
+            str(request.page_resource_id) if request.page_resource_id else None,
+            request.payload,
+        )
+        require_change_author(conn, principal, str(change_id))
+        require_scoped_operation(
+            conn, principal, request.operation_type,
             str(request.page_resource_id) if request.page_resource_id else None,
             request.payload,
         )
