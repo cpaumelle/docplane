@@ -1,6 +1,17 @@
-"""MCP server exposing the DocPlane contributor API."""
+"""MCP server exposing the DocPlane contributor API.
+
+Two transports:
+
+* ``http`` (default): streamable HTTP behind ``MCP_API_KEY``, as deployed in
+  the container next to the API.
+* ``stdio`` (``--transport stdio`` or ``MCP_TRANSPORT=stdio``): run by an MCP
+  client as a child process of one OS user, with no network listener. Pair it
+  with ``DOCPLANE_TOKEN_FILE`` so the user's own token never sits in an MCP
+  client configuration file; see docs/tutorials/07-connect-your-agents.md.
+"""
 from __future__ import annotations
 
+import argparse
 import hmac
 import os
 import sys
@@ -12,7 +23,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from allowed_hosts import default_allowed_hosts, default_allowed_origins, port_from_spec
-from common import DOCPLANE_API_URL, DOCPLANE_TOKEN
+from common import DOCPLANE_API_URL, DOCPLANE_TOKEN, ConfigError, require_https_for_remote
 from tools import docs as docs_tools
 from tools import work as work_tools
 
@@ -89,7 +100,21 @@ async def healthz(_request):
     )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="docplane-mcp")
+    parser.add_argument("--transport", choices=("http", "stdio"),
+                        default=os.environ.get("MCP_TRANSPORT", "http") or "http")
+    args = parser.parse_args(argv)
+    if args.transport == "stdio":
+        try:
+            require_https_for_remote(DOCPLANE_API_URL)
+        except ConfigError as exc:
+            sys.exit(f"docplane-mcp: {exc}")
+        if not DOCPLANE_TOKEN:
+            sys.exit("docplane-mcp: no token: set DOCPLANE_TOKEN_FILE (or DOCPLANE_TOKEN)")
+        # stdout carries the MCP protocol: diagnostics go to stderr only.
+        mcp.run(transport="stdio")
+        return
     if not MCP_API_KEY:
         print("MCP_API_KEY is not configured; MCP requests will fail", file=sys.stderr)
     if not DOCPLANE_TOKEN:

@@ -17,7 +17,7 @@ from uuid import uuid4
 import httpx
 
 import common
-from common import DOCPLANE_API_URL, DOCPLANE_TOKEN
+from common import DOCPLANE_API_URL, DOCPLANE_TOKEN, HTTP_VERIFY
 
 # Bound for content_path reads: generous for documentation, small enough that
 # a mistaken path (a log, a dump) fails loudly instead of publishing garbage.
@@ -69,7 +69,8 @@ def _request(method: str, path: str, *, body: dict | None = None, idempotency_ke
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     try:
-        response = httpx.request(method, f"{DOCPLANE_API_URL}{path}", headers=headers, json=body, timeout=60)
+        response = httpx.request(method, f"{DOCPLANE_API_URL}{path}", headers=headers, json=body, timeout=60,
+                                    verify=HTTP_VERIFY)
         try:
             payload = response.json()
         except Exception:
