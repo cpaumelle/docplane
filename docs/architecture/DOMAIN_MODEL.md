@@ -392,6 +392,7 @@ dashboard view exists; it does not mean every deployment runs it.
 | Librarian | Designed; read-only development worker only | [The Librarian](LIBRARIAN.md) |
 | Model entities, links, page links, contracts | Built | migration 002; `/api/v1/model/*` |
 | Generated artifacts, provenance, execution contracts, projections | Built | migrations 004, 006, 007, 015 to 018 |
+| Scoped contributors | Built | migration 023, `SCOPED_CONTRIBUTOR` |
 | Artifact-scoped automation principals | Built | migration 019; `SCOPED_AUTOMATION` |
 | Structured schema projection | Built | `/api/v1/model/structure*` |
 | Observations and current status | Built | migration 003; `/api/v1/observations` |

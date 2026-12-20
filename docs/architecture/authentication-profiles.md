@@ -52,6 +52,7 @@ Self-issue creates only a short-lived `AGENT` contributor. The narrower
 identities are always operator-issued through the bootstrap administration
 path, whatever the profile:
 
+- `SCOPED_CONTRIBUTOR` principals with contributor reads and explicit WORK or page write grants (see [Scoped contributors](#scoped-contributors)).
 - `SCOPED_AUTOMATION` principals for generators and observers, limited to their
   granted artifacts and operations;
 - `WORK_COLLABORATOR` participants of the [addressed WORK inbox](work-inbox.md),
@@ -101,6 +102,83 @@ deny  all;
 - After changing a mounted policy, run `nginx -t` and `nginx -s reload` in the `docs-web` container.
 
 `scripts/tests/test_front_self_issue_admission.sh` exercises the route with and without a policy, using real containers.
+
+## Scoped contributors
+
+A principal issued through `POST /api/v1/bootstrap/principals` with a `write_scope` is a
+`SCOPED_CONTRIBUTOR` (kind `AGENT` or `AUTOMATION`). It reads everything a contributor reads and
+writes only what its scope names. docs-api enforces this; the client cannot widen it.
+
+```json
+{"display_name": "notes-writer", "principal_kind": "AGENT",
+ "write_scope": {"work_write": true, "page_path_prefixes": ["team-notes/"],
+                 "content_guard": "FINANCIAL_IDENTIFIERS"}}
+```
+
+- **`work_write`** allows WORK item updates (`POST /initiatives/{id}/updates`), activities
+  (`POST /initiatives/{id}/activities`) and new captures (`POST /work/captures`). Creating
+  initiatives, transitions, dispositions, links and capture triage stay with full contributors.
+- **`page_path_prefixes`** (each a safe relative directory ending in `/`) allow the page
+  authoring routes: changes, their operations, validate, publish and abandon, and the one-call
+  `replace` and `patch`. Only content edits are allowed (`CREATE_PAGE`, `REPLACE_DOCUMENT`,
+  `PATCH_TEXT`, `REPLACE_SECTION`, `INSERT_BEFORE_HEADING`, `INSERT_AFTER_HEADING`), every target
+  path must lie under a prefix, and the change must be the principal's own. The path checks run
+  when an operation is added and again over the whole change at validate and publish.
+- Every other write returns `403 PRINCIPAL_WRITE_SCOPE_DENIED`,
+  `PRINCIPAL_PAGE_PATH_SCOPE_DENIED`, `PRINCIPAL_CHANGE_OPERATION_DENIED` or
+  `PRINCIPAL_CHANGE_SCOPE_DENIED`. A scoped contributor without a scope row writes nothing.
+- Writes are attributed to the principal like any contributor's: WORK activity authors, change
+  authors and the event ledger carry its `principal_id`. `GET /api/v1/me` reports
+  `authorization_mode` and `write_scope`.
+
+### Scope belongs to the credential, not the host
+
+A scoped contributor's limits apply to its own token. Under `private_fabric`, self-issue needs no
+existing credential, only a request through the front's self-issue route, so a client whose network
+path reaches that route can mint a separate general `AGENT` contributor token beside its scoped one.
+A scope is therefore a guarantee only where self-issue is off (`managed`, the default) or where
+[admission is narrowed](#narrowing-self-issue-admission) so the scoped client's host cannot self-issue.
+
+### Closed request bodies
+
+`POST /api/v1/bootstrap/principals` refuses unknown fields with `422` (`extra_forbidden`, naming the
+field) at the top level, inside `write_scope` and inside each `artifact_scopes` entry. A misspelt
+`write_scopes` or `content_guards` is an error, never silently dropped: dropping it would issue a
+broader principal than the operator asked for. `metadata` stays a free-form object. Bodies that use
+only the documented fields (`display_name`, `principal_kind`, `expires_at`, `metadata`,
+`artifact_scopes`, `write_scope`) are unaffected.
+
+### Rolling back the image
+
+Migration `023` is additive, so a rollback restores the previous image and leaves the schema. Code from
+before this feature does not know `SCOPED_CONTRIBUTOR`: it treats such a principal as a **full
+contributor**. Rehearsed on a disposable PostgreSQL, the same scoped credential that is refused
+`POST /api/v1/initiatives` with `403 PRINCIPAL_WRITE_SCOPE_DENIED` here creates an initiative
+(`201`) on the previous code. Therefore, before restoring a pre-023 image while any scoped
+contributor is active, suspend them, and restore them after rolling forward:
+
+1. Record and suspend: `UPDATE docplane.principals SET status = 'SUSPENDED' WHERE authorization_mode = 'SCOPED_CONTRIBUTOR' AND status = 'ACTIVE' RETURNING principal_id;` Keep the returned ids.
+2. Restore the previous image. The suspended credentials answer `403 AUTH_PRINCIPAL_INACTIVE` on both versions.
+3. After rolling forward, set exactly the recorded ids back to `ACTIVE`; the scope row is untouched and enforcement resumes.
+
+Do not delete the scope rows or drop the constraint: existing `SCOPED_CONTRIBUTOR` principals would
+then violate it. Revoking a token (not suspending the principal) is also safe but is not reversible.
+
+### Content guard
+
+`content_guard: FINANCIAL_IDENTIFIERS` scans every write request from the principal before the
+route runs: every JSON string, object keys included, and every query value. A match refuses the
+request with `422 CONTENT_GUARD_REFUSED`, naming the guard, the `rule` and the JSON pointer of
+the field. The matched text is never returned, logged or stored, and nothing from the request is
+written. Rules: `currency_amount` (a number beside a currency symbol or ISO 4217 code),
+`iban` (mod-97 valid), `card_number` (Luhn valid), `sort_code` (`NN-NN-NN`, or six digits
+labelled as a sort code), `account_number` (six to ten digits labelled as an account) and `bic`
+(valid country code, with a digit in the location or branch part, or labelled BIC/SWIFT).
+
+The guard is conservative on purpose: it refuses some non-financial text (a shell `$1` reads as
+a dollar amount) rather than pass a real value. Counts, sizes, dates, versions, revisions,
+hashes, UUIDs and addresses pass. It is a backstop for a writer that must never publish such
+values, not a data-loss-prevention system: it cannot recognise a value written in words.
 
 ## Configuration
 

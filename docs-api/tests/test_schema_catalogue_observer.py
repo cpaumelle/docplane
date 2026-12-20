@@ -132,7 +132,7 @@ def test_wrapper_shares_lock_and_contention_is_benign_without_probe(tmp_path):
     wrapper = scripts / "run_schema_catalogue_source_observer.sh"
     wrapper.write_text((SCRIPTS / wrapper.name).read_text(encoding="utf-8"), encoding="utf-8")
     wrapper.chmod(0o755)
-    for module in ("secret_source.py", "schema_catalogue_connection.py"):
+    for module in ("secret_source.py", "schema_catalogue_connection.py", "schema_catalogue_endpoint.sh"):
         (scripts / module).write_text((SCRIPTS / module).read_text(encoding="utf-8"), encoding="utf-8")
     marker = tmp_path / "observer-called"
     (scripts / "schema_catalogue_observer.py").write_text(
@@ -183,7 +183,7 @@ def test_observer_host_wrapper_uses_its_own_secret_files_and_source_parameters(t
     wrapper = scripts / "run_schema_catalogue_source_observer.sh"
     wrapper.write_text((SCRIPTS / wrapper.name).read_text(encoding="utf-8"), encoding="utf-8")
     wrapper.chmod(0o755)
-    for module in ("secret_source.py", "schema_catalogue_connection.py"):
+    for module in ("secret_source.py", "schema_catalogue_connection.py", "schema_catalogue_endpoint.sh"):
         (scripts / module).write_text((SCRIPTS / module).read_text(encoding="utf-8"), encoding="utf-8")
     receipt = tmp_path / "observer-receipt.json"
     (scripts / "schema_catalogue_observer.py").write_text(

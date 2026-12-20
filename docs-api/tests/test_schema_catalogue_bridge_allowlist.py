@@ -62,7 +62,7 @@ def _wrapper_run(tmp_path, wrapper_name, env_file_var, token_var, *, environment
     wrapper = scripts / wrapper_name
     wrapper.write_text((SCRIPTS / wrapper_name).read_text(encoding="utf-8"), encoding="utf-8")
     wrapper.chmod(0o755)
-    for module in ("secret_source.py", "schema_catalogue_connection.py"):
+    for module in ("secret_source.py", "schema_catalogue_connection.py", "schema_catalogue_endpoint.sh"):
         (scripts / module).write_text((SCRIPTS / module).read_text(encoding="utf-8"), encoding="utf-8")
     receipt = tmp_path / "receipt.json"
     stub = "schema_catalogue.py" if "reconciliation" in wrapper_name else "schema_catalogue_observer.py"

@@ -81,44 +81,12 @@ mapfile -t containers < <(printf '%s\n' "$container_output" | sed '/^$/d')
 (( ${#containers[@]} == 1 )) \
   || fail "PostgreSQL runtime identity did not resolve uniquely"
 
-network_output="$(
-  docker inspect --format '{{range $name, $network := .NetworkSettings.Networks}}{{printf "%s=%s\n" $name $network.IPAddress}}{{end}}' \
-    "${containers[0]}"
-)" || fail "PostgreSQL endpoint lookup failed"
-mapfile -t network_rows < <(printf '%s\n' "$network_output" | sed '/^$/d')
-addresses=()
-network_names=()
-for row in "${network_rows[@]}"; do
-  network_names+=("${row%%=*}")
-  address="${row#*=}"
-  [[ -n "$address" ]] && addresses+=("$address")
-done
-(( ${#addresses[@]} == 1 )) \
-  || fail "PostgreSQL endpoint did not resolve uniquely"
-export CATALOGUE_SOURCE_HOST="${addresses[0]}"
-python3 - "$CATALOGUE_SOURCE_HOST" <<'PY' || fail "PostgreSQL endpoint validation failed"
-import ipaddress
-import sys
-ipaddress.ip_address(sys.argv[1])
-PY
-# Plaintext (sslmode=disable) is allowed only on an unpublished Docker bridge whose
-# (environment, source identity) pair is allowlisted here; the live container must be
-# attached to exactly that network. Keep in step with scripts/schema_catalogue_connection.py
-# (_PLAINTEXT_BRIDGES).
-plaintext_bridge_network() {
-  local environment="$1" identity="$2"
-  case "$environment" in
-    development) [[ "$identity" == "VM1124/trevarn" ]] && echo trevarn-net ;;
-    production)  [[ "$identity" == "VPS3/trevarn" ]] && echo trevarn-net ;;
-  esac
-  return 0
-}
-if [[ "${CATALOGUE_SOURCE_SSLMODE:-${PGSSLMODE:-}}" == "disable" ]]; then
-  expected_network="$(plaintext_bridge_network "${CATALOGUE_ENVIRONMENT:-}" "${CATALOGUE_SOURCE_IDENTITY:-}")"
-  [[ -n "$expected_network" && " ${network_names[*]} " == *" $expected_network "* ]] \
-    || fail "sslmode=disable is allowed only for an allowlisted Trevarn Docker bridge (VM1124 development, VPS3 production)"
-  export CATALOGUE_SOURCE_DOCKER_NETWORK_VERIFIED="$expected_network"
-fi
+# Address selection, the optional explicit network and the plaintext-bridge rule are
+# shared with the other wrapper (scripts/schema_catalogue_endpoint.sh).
+# shellcheck source=schema_catalogue_endpoint.sh
+. "$repository_root/scripts/schema_catalogue_endpoint.sh" \
+  || fail "shared endpoint resolution is unavailable"
+schema_catalogue_select_endpoint "${containers[0]}"
 
 # Projection-status metrics for node_exporter, one file per database, through the shared
 # writer (the same three series and alerts as every generated projection). A dry run never

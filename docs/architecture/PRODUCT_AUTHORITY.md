@@ -7,9 +7,10 @@ generated pages and every agent's private notes are copies or evidence.
 ## Identities
 
 Every request is made as a named principal. Most are **contributors** with the
-same rights; there are no reader, editor, reviewer or merger tiers. Two
+same rights; there are no reader, editor, reviewer or merger tiers. Three
 fail-closed modes are narrower (`docs-api/app/agent_auth.py`):
 
+- `SCOPED_CONTRIBUTOR` principals have contributor read access. Their grants limit writes to WORK contributions, page content under approved prefixes, or both (migration 023).
 - `SCOPED_AUTOMATION` principals may write only the artifacts, operations and
   page-path prefixes they were granted (migration 019);
 - `WORK_COLLABORATOR` principals may use only the addressed inbox for their

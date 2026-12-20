@@ -208,9 +208,23 @@ reject DSNs in their settings files.
 ## Runtime discovery and exclusion
 
 The wrapper selects one running container by the stable Compose project and
-service labels. It then requires exactly one usable container-network address.
-Zero or ambiguous containers or addresses fail closed; there is no localhost,
-container-name, stale-address or broad-environment fallback.
+service labels. Both wrappers then choose its address through one shared
+implementation, `scripts/schema_catalogue_endpoint.sh`:
+
+- without `CATALOGUE_SOURCE_DOCKER_NETWORK`, the container must have exactly one
+  network with an address (a single-network container, the common case);
+- with `CATALOGUE_SOURCE_DOCKER_NETWORK=<docker network name>`, only that network
+  is considered: the container must be attached to it exactly once, with one
+  address. Every other attachment is ignored, whatever order Docker lists them in.
+
+Set the network whenever the source container is on more than one Docker network.
+Choose the one the catalogue role is admitted from, which is a deployment fact
+(the Compose network definition and PostgreSQL HBA), not a guess. Zero or
+ambiguous containers, a configured network that is absent, unaddressed or
+duplicated, an invalid network name, and an address that does not parse all fail
+closed with exit 78 before the Python entrypoint runs. The first or "any" address
+is never taken, and there is no localhost, container-name, stale-address or
+broad-environment fallback. The setting is a network name, never an address.
 
 The logical exclusion domain is `schema-catalogue`. Its deployed lock is
 `/run/lock/docplane-schema-catalogue.lock`, opened nonblockingly and held over
@@ -300,7 +314,16 @@ CATALOGUE_SOURCE_PASSWORD=<that role's credential>
 CATALOGUE_SOURCE_PORT=5432
 CATALOGUE_SOURCE_COMPOSE_PROJECT=charliehub
 CATALOGUE_SOURCE_COMPOSE_SERVICE=charliehub-postgres
+CATALOGUE_SOURCE_DOCKER_NETWORK=charliehub-net-data
 ```
+
+`charliehub-postgres` is on two Docker networks: `charliehub-net-data` (its
+Compose alias `charliehub-postgres`, used by every database client) and
+`charliehub-net-kerlink-register` (since 2026-12-13, the separate source address
+for the private Kerlink register route; its HBA rejects every role except the
+Kerlink recovery role from that bridge's gateway). The catalogue therefore names
+`charliehub-net-data` in both consumers' settings (generator and observer).
+Without it, both wrappers fail closed with "endpoint did not resolve uniquely".
 
 The wrapper runs on the hub2 host and reaches the container-network address
 directly; `charliehub-postgres` authenticates network connections with
@@ -403,16 +426,19 @@ presented as production structure under `trevarn`.
 
 Both Trevarn PostgreSQL containers run without server TLS and publish no port, so
 the host-local bridge hop uses `sslmode=disable`. That is accepted only when the
-wrapper has verified the single discovered container is attached to the network
-bound to the `(CATALOGUE_ENVIRONMENT, CATALOGUE_SOURCE_IDENTITY)` pair:
+address the wrapper selected is on the network bound to the
+`(CATALOGUE_ENVIRONMENT, CATALOGUE_SOURCE_IDENTITY)` pair. Mere attachment is
+not enough: on a multi-network container, set `CATALOGUE_SOURCE_DOCKER_NETWORK`
+to that bridge.
 
 | Environment | Source identity | Required network |
 |---|---|---|
 | `development` | `VM1124/trevarn` | `trevarn-net` |
 | `production` | `VPS3/trevarn` | `trevarn-net` |
 
-The table lives twice on purpose and must stay in step: `plaintext_bridge_network()`
-in both wrappers and `_PLAINTEXT_BRIDGES` in `scripts/schema_catalogue_connection.py`.
+The table lives twice on purpose and must stay in step:
+`schema_catalogue_plaintext_bridge_network()` in `scripts/schema_catalogue_endpoint.sh`
+(shared by both wrappers) and `_PLAINTEXT_BRIDGES` in `scripts/schema_catalogue_connection.py`.
 Adding a pair is a code change with its own review, never a settings-file value.
 This replaces the single hard-coded VM1124 rule; the VM1124 development one-shot
 is unchanged.

@@ -53,9 +53,10 @@ complete by itself.
 ## Identity
 
 Every request is made as a named principal (`HUMAN`, `AGENT` or `AUTOMATION`).
-Most principals are **contributors** with the same rights. Two narrower modes
+Most principals are **contributors** with the same rights. Three narrower modes
 exist, each fail-closed:
 
+- `SCOPED_CONTRIBUTOR` principals have contributor read access. Their grants limit writes to WORK contributions, page content under approved prefixes, or both (migration 023).
 - `SCOPED_AUTOMATION`: a generator or observer limited to the artifacts,
   operations and page-path prefixes it was granted;
 - `WORK_COLLABORATOR`: an inbox participant limited to its granted initiatives

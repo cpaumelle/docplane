@@ -4,8 +4,8 @@
 > Current behaviour: [Agent interface](AGENT_INTERFACE.md),
 > [Product authority](PRODUCT_AUTHORITY.md) and
 > [Agent onboarding](agent-onboarding.md). Since this slice, DocPlane has added
-> the model, observe and WORK coordination APIs, and two scoped identity modes
-> (`SCOPED_AUTOMATION` and `WORK_COLLABORATOR`) alongside contributors.
+> the model, observe and WORK coordination APIs, and three scoped identity modes
+> (`SCOPED_AUTOMATION`, `SCOPED_CONTRIBUTOR` and `WORK_COLLABORATOR`) alongside contributors.
 
 **Status:** implemented
 
