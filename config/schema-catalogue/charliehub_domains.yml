@@ -127,3 +127,44 @@ schemas:
           Cross-subsystem governance, deploy evidence and the migration ledger
           shared across control-plane services.
         tables: [governance_audit, deploy_log, schema_migrations]
+  runtime:
+    title: Runtime Manifest
+    description: >-
+      W4-1.5B Runtime Manifest: runtime.artifacts records, per CCM edge
+      (edge_id -> ccm.edges), each file expected on the edge host with its
+      target path, mode, owner, canonical source, render strategy, activation
+      and expected content SHA-256. Transitional: the table exists, but it has
+      no verified owning API or activated lifecycle contract; see
+      control-plane/design/runtime-manifest-architecture.md. The CCM-Edge
+      retire path relies on its ON DELETE behaviour (domain-manager
+      app/routers/ccm_edge.py). This page is deployed-structure evidence,
+      not an authority.
+    canonical:
+      status: NOT_YET_COMPARED
+      source: >-
+        charliehub-hub2 transit-manager/migrations/050_runtime_artifacts.sql,
+        applied by scripts/migrate_schema.py (the same ledger and clean-apply
+        method as transit)
+      reason: >-
+        Created by a numbered Transit Manager migration; the automated
+        canonical-versus-deployed comparison is phase 2.
+  kerlink_publication:
+    title: Kerlink publication register
+    description: >-
+      Private register of the currently published signed Kerlink gateway
+      bundle: current_bundle is a single row (generation; manifest and archive
+      with their signatures; bootstrap; the previous generation's manifest and
+      archive), receipt is a digest-only read model, and the SECURITY DEFINER
+      function acknowledge() advances generations (functions are not
+      catalogued). Owner role kerlink_register_owner; read access only for the
+      verifier and recovery roles; reachable only on the HBA-scoped
+      charliehub-net-kerlink-register route. Authority and bundle semantics:
+      services/kerlink-manager.md (Signed bundle model). The catalogue shows
+      structure only, never rows.
+    canonical:
+      status: NOT_AVAILABLE
+      reason: >-
+        Created once on 2026-12-13 from a publication register SQL file in the
+        Kerlink Manager runtime package. That file's source repository and
+        commit could not be established, and no migration ledger reproduces the
+        schema. This page shows the deployed structure only.
