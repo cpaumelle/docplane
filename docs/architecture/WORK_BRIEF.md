@@ -136,9 +136,9 @@ withheld, never as an empty to-do list.
 - **Read-only shim.** [`docplane-mcp-shim`](../../docplane-mcp-shim/README.md)
   exposes `work_brief` with the context token removed, because it has no update
   tool.
-- **Bundled MCP server.** `mcp/tools/work.py` does not expose brief or update
-  tools today. A deployment that wants agents to update briefs through MCP needs
-  its own adapter over these two routes.
+- **Bundled MCP server.** Check the connected server’s tool list for `work_brief` and
+  `work_update`. Where available, pass the brief’s context token and a caller-supplied
+  UUID idempotency key to `work_update`. Otherwise use the HTTP routes above.
 
 ## Adopting briefs on an existing initiative
 

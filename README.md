@@ -264,7 +264,7 @@ All settings live in `.env`; `.env.example` lists them with comments.
 | `docplane-mcp-shim/` | Read-only, single-file stdio MCP server. |
 | `mkdocs/` | Rendered-site configuration and theme. |
 | `migration/` | Corpus import libraries: redaction and import transforms, link discovery and rewriting. |
-| `scripts/` | Operator tooling: contributor bootstrap, generators and reconcilers, link repair, knowledge-class suggest and apply, and the development WORK worker. |
+| `scripts/` | Operator tooling: contributor bootstrap, generators and reconcilers, link repair, inline WebP image embedding, knowledge-class suggest and apply, and the development WORK worker. |
 | `config/` | Generator configuration, e.g. the meter-list service map and schema-catalogue sources. |
 | `examples/` | Example corpora, such as knowledge classes. |
 | `design/` | Proposals under review. They are not policy. |
@@ -293,4 +293,4 @@ All settings live in `.env`; `.env.example` lists them with comments.
 - [Reorganisation control plane](docs/architecture/REORGANISATION_CONTROL_PLANE.md): governed structural change.
 - [Redaction invariants](docs/architecture/REDACTION_INVARIANTS.md): how secrets are kept out of the corpus, failing closed.
 
-**Operations:** [Schema catalogue](docs/operations/SCHEMA_CATALOGUE.md), [Meter-list importer](docs/operations/METER_LIST_IMPORTER.md), [Invariant register](docs/operations/INVARIANT_REGISTER.md), [WORK catalogue](docs/operations/WORK_CATALOGUE.md), [Generated-condition reconciliation](docs/operations/GENERATED_CONDITION_RECONCILIATION.md).
+**Operations:** [Schema catalogue](docs/operations/SCHEMA_CATALOGUE.md), [Meter-list importer](docs/operations/METER_LIST_IMPORTER.md), [Invariant register](docs/operations/INVARIANT_REGISTER.md), [WORK catalogue](docs/operations/WORK_CATALOGUE.md), [Generated-condition reconciliation](docs/operations/GENERATED_CONDITION_RECONCILIATION.md), [Inline image embedding](docs/operations/INLINE_IMAGE_EMBEDDING.md).

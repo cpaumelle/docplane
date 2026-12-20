@@ -361,7 +361,7 @@ The bundled DocPlane MCP server (`mcp/`) is a client of the same contributor API
 - **know:** `search_docs`, `read_doc`, `read_doc_outline`, `read_doc_section`, `patch_doc`, `replace_doc_section`, `insert_doc_before_heading`, `insert_doc_after_heading`, `list_docs`, `write_doc`, `archive_doc`, `know_classify_doc` and `resolve_concept`;
 - **work:** `work_capture`, `work_inbox` (the capture inbox, not the addressed inbox), `work_triage`, `work_promote`, `work_list`, `work_get`, `work_note`, `work_transition`, `work_link` and `work_dispositions`.
 
-`patch_doc` is the discoverable default for small text edits; `replace_doc_section` and the `insert_doc_*_heading` tools operate on a whole explicit-`{#id}` section with an exact revision and section hash. The bundled server has no brief, update or addressed-inbox tools; use HTTP for those. Raw HTTP remains the complete and authoritative contract, and MCP success must preserve the same revision, publication and certification semantics.
+`patch_doc` is the discoverable default for small text edits; `replace_doc_section` and the `insert_doc_*_heading` tools operate on a whole explicit-`{#id}` section with an exact revision and section hash. Check the server’s advertised tools for `work_brief` and `work_update` before relying on them. Use HTTP if unavailable and for the addressed inbox. Raw HTTP remains the complete and authoritative contract, and MCP success must preserve the same revision, publication and certification semantics.
 
 For a client that must only read, use the [`docplane-mcp-shim`](../../docplane-mcp-shim/README.md): page reads plus `work_brief` and `work_history`, and no writes.
 
