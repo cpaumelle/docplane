@@ -70,7 +70,7 @@ def source_connection_parameters() -> dict[str, str]:
 # Plaintext (sslmode=disable) is allowed only on a wrapper-verified, unpublished Docker
 # bridge whose (environment, source identity) pair is listed here. The wrapper verifies
 # the network name against the live container and exports it; this table must stay in
-# step with plaintext_bridge_network() in both wrappers. Both Trevarn PostgreSQL
+# step with schema_catalogue_plaintext_bridge_network() in scripts/schema_catalogue_endpoint.sh. Both Trevarn PostgreSQL
 # containers run without server TLS and publish no port; the bridge hop is host-local.
 _PLAINTEXT_BRIDGES = (
     ("development", "VM1124/trevarn", "trevarn-net"),
