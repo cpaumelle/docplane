@@ -18,6 +18,7 @@ from app.reorganisation_api import router as reorganisation_router
 from app.structure_api import router as structure_router
 from app.system_api import router as system_router
 from app.trust_api import router as trust_router
+from app.work_inbox_api import router as work_inbox_router
 from app.work_api import router as work_router
 from app.work_brief_api import router as work_brief_router
 from app.work_conditions_api import router as work_conditions_router
@@ -45,6 +46,7 @@ app.include_router(agent_router)
 app.include_router(agent_shortcuts_router)
 app.include_router(event_router)
 app.include_router(work_router)
+app.include_router(work_inbox_router)
 app.include_router(work_brief_router)
 app.include_router(work_conditions_router)
 app.include_router(model_router)
@@ -54,6 +56,22 @@ app.include_router(observe_router)
 app.include_router(verification_router)
 app.include_router(trust_router)
 app.include_router(reorganisation_router)
+@app.on_event("startup")
+def validate_inbox_secret_configuration():
+    # Missing unconfigured secrets leave the optional inbox unavailable; any
+    # configured file or ambiguous source must fail before serving traffic.
+    import os
+    from app.inbox_secrets import read_secret, read_key_directory, InboxSecretError
+    for name in ("DOCPLANE_WORK_INBOX_CURSOR_SECRET", "DOCPLANE_WORK_INBOX_ACTIVE_KID"):
+        if os.environ.get(name + "_FILE"):
+            read_secret(name)
+    directory = os.environ.get("DOCPLANE_WORK_INBOX_SIGNING_KEYS_DIR")
+    if directory:
+        if "DOCPLANE_WORK_INBOX_SIGNING_KEYS" in os.environ:
+            raise InboxSecretError("ambiguous signing key sources")
+        read_key_directory(directory)
+
+
 install_agent_contract(app)
 install_operation_contract(app)
 install_discriminated_operation_requests(app)
