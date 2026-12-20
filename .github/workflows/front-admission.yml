@@ -1,0 +1,22 @@
+name: front-admission
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  self-issue-admission:
+    runs-on: [self-hosted, linux, x64, charliehub]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Front self-issue admission (real containers)
+        run: bash scripts/tests/test_front_self_issue_admission.sh

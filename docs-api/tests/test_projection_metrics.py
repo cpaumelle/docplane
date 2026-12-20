@@ -58,3 +58,20 @@ def test_rewrite_replaces_rather_than_appends(tmp_path):
     text = target.read_text()
     assert text.count("docplane_generated_projection_drift{") == 1
     assert 'docplane_generated_projection_drift{artifact="work-catalogue"} 0' in text
+
+
+def test_artifact_label_escapes_backslashes_quotes_and_newlines(tmp_path):
+    raw_artifact = 'proj\\name"quoted\nline2'
+    escaped = 'proj\\\\name\\"quoted\\nline2'
+    target = _write(tmp_path, artifact=raw_artifact, drift=False, success=True)
+    text = target.read_text()
+    lines = text.splitlines()
+    # No raw newline from the label value may split a series line.
+    assert len([line for line in lines if line and not line.startswith("#")]) == 3
+    assert text.count("# HELP") == 3 and text.count("# TYPE") == 3
+    assert f'docplane_generated_projection_drift{{artifact="{escaped}"}} 0' in lines
+    assert f'docplane_generated_projection_reconcile_success{{artifact="{escaped}"}} 1' in lines
+    assert any(
+        line.startswith(f'docplane_generated_projection_last_run_unixtime{{artifact="{escaped}"}} ')
+        for line in lines
+    )
