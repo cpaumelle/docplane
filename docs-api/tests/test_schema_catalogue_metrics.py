@@ -73,7 +73,7 @@ def _wrapper(tmp_path, *wrapper_args, metrics_env=None, make_dir=True):
     wrapper = scripts / "run_schema_catalogue_reconciliation.sh"
     wrapper.write_text((SCRIPTS / wrapper.name).read_text(encoding="utf-8"), encoding="utf-8")
     wrapper.chmod(0o755)
-    for module in ("secret_source.py", "schema_catalogue_connection.py"):
+    for module in ("secret_source.py", "schema_catalogue_connection.py", "schema_catalogue_endpoint.sh"):
         (scripts / module).write_text((SCRIPTS / module).read_text(encoding="utf-8"), encoding="utf-8")
     receipt = tmp_path / "receipt.json"
     (scripts / "schema_catalogue.py").write_text(
