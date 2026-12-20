@@ -423,6 +423,11 @@ def schema_catalogues_mappings(
     return desired
 
 
+def _escape_prometheus_label(value: str) -> str:
+    """Escape a Prometheus text-format label value: backslashes, double quotes, newlines."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 def write_projection_metrics(path: str, *, artifact: str, drift: bool, success: bool,
                              unlisted: list[str] | None = None) -> None:
     """Atomically publish the generated-projection status metrics for node_exporter.
@@ -438,16 +443,17 @@ def write_projection_metrics(path: str, *, artifact: str, drift: bool, success: 
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
+    escaped_artifact = _escape_prometheus_label(artifact)
     content = (
         "# HELP docplane_generated_projection_drift Whether live source state differs from the published generation fingerprint.\n"
         "# TYPE docplane_generated_projection_drift gauge\n"
-        f'docplane_generated_projection_drift{{artifact="{artifact}"}} {int(drift)}\n'
+        f'docplane_generated_projection_drift{{artifact="{escaped_artifact}"}} {int(drift)}\n'
         "# HELP docplane_generated_projection_reconcile_success Whether the most recent reconciliation completed successfully.\n"
         "# TYPE docplane_generated_projection_reconcile_success gauge\n"
-        f'docplane_generated_projection_reconcile_success{{artifact="{artifact}"}} {int(success)}\n'
+        f'docplane_generated_projection_reconcile_success{{artifact="{escaped_artifact}"}} {int(success)}\n'
         "# HELP docplane_generated_projection_last_run_unixtime Unix time of the most recent reconciliation status check.\n"
         "# TYPE docplane_generated_projection_last_run_unixtime gauge\n"
-        f'docplane_generated_projection_last_run_unixtime{{artifact="{artifact}"}} {now}\n'
+        f'docplane_generated_projection_last_run_unixtime{{artifact="{escaped_artifact}"}} {now}\n'
     )
     # Schema catalogues only: coverage of the source database. `unlisted` is None when the
     # coverage check did not run or failed, and then nothing is emitted (absence means unknown,
@@ -456,7 +462,7 @@ def write_projection_metrics(path: str, *, artifact: str, drift: bool, success: 
         content += (
             "# HELP docplane_schema_catalogue_unlisted_schemas Schemas present in the source database but not catalogued and not deliberately ignored.\n"
             "# TYPE docplane_schema_catalogue_unlisted_schemas gauge\n"
-            f'docplane_schema_catalogue_unlisted_schemas{{artifact="{artifact}"}} {len(unlisted)}\n'
+            f'docplane_schema_catalogue_unlisted_schemas{{artifact="{escaped_artifact}"}} {len(unlisted)}\n'
         )
         if unlisted:
             content += (
@@ -464,7 +470,8 @@ def write_projection_metrics(path: str, *, artifact: str, drift: bool, success: 
                 "# TYPE docplane_schema_catalogue_unlisted_schema gauge\n"
             )
             for name in unlisted:
-                content += f'docplane_schema_catalogue_unlisted_schema{{artifact="{artifact}",schema="{name}"}} 1\n'
+                escaped_schema = _escape_prometheus_label(name)
+                content += f'docplane_schema_catalogue_unlisted_schema{{artifact="{escaped_artifact}",schema="{escaped_schema}"}} 1\n'
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=destination.parent, delete=False) as handle:
         handle.write(content)
         temporary = Path(handle.name)

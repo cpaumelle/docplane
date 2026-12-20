@@ -151,22 +151,205 @@ def test_user_schema_query_excludes_system_namespaces():
     assert "NOT LIKE 'pg\\_%'" in USER_SCHEMAS_SQL
 
 
+def test_prometheus_label_escaping_order():
+    assert schema_catalogue._escape_prometheus_label("ordinary_name") == "ordinary_name"
+    assert schema_catalogue._escape_prometheus_label(r"a\b") == r"a\\b"
+    assert schema_catalogue._escape_prometheus_label('a"b') == r'a\"b'
+    assert schema_catalogue._escape_prometheus_label("a\nb") == r"a\nb"
+    # Backslashes must be escaped before double quotes and newlines so newly
+    # inserted escape prefixes are never double-escaped.
+    assert schema_catalogue._escape_prometheus_label('a\\"b\nc') == r'a\\\"b\nc'
+
+
 def test_coverage_metric_series_per_unlisted_schema(tmp_path):
     target = tmp_path / "m.prom"
     schema_catalogue.write_projection_metrics(str(target), artifact="schema-catalogue-trevarn", drift=False,
                                               success=True, unlisted=["new_solution", "zz"])
+    text = target.read_text()
     series = _series(target)
+    assert series['docplane_generated_projection_drift{artifact="schema-catalogue-trevarn"}'] == "0"
+    assert series['docplane_generated_projection_reconcile_success{artifact="schema-catalogue-trevarn"}'] == "1"
+    assert 'docplane_generated_projection_last_run_unixtime{artifact="schema-catalogue-trevarn"}' in series
     assert series['docplane_schema_catalogue_unlisted_schemas{artifact="schema-catalogue-trevarn"}'] == "2"
     assert series['docplane_schema_catalogue_unlisted_schema{artifact="schema-catalogue-trevarn",schema="new_solution"}'] == "1"
-    assert series['docplane_generated_projection_reconcile_success{artifact="schema-catalogue-trevarn"}'] == "1"
+    assert series['docplane_schema_catalogue_unlisted_schema{artifact="schema-catalogue-trevarn",schema="zz"}'] == "1"
+    assert text.count("# HELP") == 5 and text.count("# TYPE") == 5
 
 
 def test_coverage_metric_zero_and_unknown(tmp_path):
     target = tmp_path / "m.prom"
+    # Empty coverage: count 0 emitted, no per-schema series, reconciliation metrics preserved.
     schema_catalogue.write_projection_metrics(str(target), artifact="a", drift=False, success=True, unlisted=[])
+    empty_text = target.read_text()
     series = _series(target)
+    assert series['docplane_generated_projection_drift{artifact="a"}'] == "0"
+    assert series['docplane_generated_projection_reconcile_success{artifact="a"}'] == "1"
+    assert 'docplane_generated_projection_last_run_unixtime{artifact="a"}' in series
     assert series['docplane_schema_catalogue_unlisted_schemas{artifact="a"}'] == "0"
     assert not any(k.startswith("docplane_schema_catalogue_unlisted_schema{") for k in series)
+    assert empty_text.count("# HELP") == 4 and empty_text.count("# TYPE") == 4
+
+    # Unknown coverage (unlisted=None): both coverage families omitted, reconciliation metrics preserved.
     schema_catalogue.write_projection_metrics(str(target), artifact="a", drift=False, success=True)
-    assert not any(k.startswith("docplane_schema_catalogue_unlisted") for k in _series(target))
+    unknown_text = target.read_text()
+    unknown_series = _series(target)
+    assert unknown_series['docplane_generated_projection_drift{artifact="a"}'] == "0"
+    assert unknown_series['docplane_generated_projection_reconcile_success{artifact="a"}'] == "1"
+    assert 'docplane_generated_projection_last_run_unixtime{artifact="a"}' in unknown_series
+    assert not any(k.startswith("docplane_schema_catalogue_unlisted") for k in unknown_series)
+    assert unknown_text.count("# HELP") == 3 and unknown_text.count("# TYPE") == 3
+
+
+def test_coverage_metric_escapes_special_characters_in_artifact_and_schema_labels(tmp_path):
+    raw_artifact = 'schema-catalogue-a\\b"c\nd'
+    escaped_artifact = 'schema-catalogue-a\\\\b\\"c\\nd'
+    raw_schemas = [
+        "ordinary",
+        r"back\slash",
+        'has"quote',
+        "two\nlines",
+        'combo\\"x\ny',
+    ]
+    expected_schemas = [
+        "ordinary",
+        r"back\\slash",
+        r'has\"quote',
+        r"two\nlines",
+        r'combo\\\"x\ny',
+    ]
+    target = tmp_path / "special.prom"
+    schema_catalogue.write_projection_metrics(
+        str(target),
+        artifact=raw_artifact,
+        drift=True,
+        success=True,
+        unlisted=raw_schemas,
+    )
+    text = target.read_text()
+    metric_lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+    # Every metric must stay on one line: 3 reconciliation + 1 count + 5 per-schema = 9.
+    assert len(metric_lines) == 9
+    assert text.count("# HELP") == 5 and text.count("# TYPE") == 5
+
+    series = _series(target)
+    assert series[f'docplane_generated_projection_drift{{artifact="{escaped_artifact}"}}'] == "1"
+    assert series[f'docplane_generated_projection_reconcile_success{{artifact="{escaped_artifact}"}}'] == "1"
+    assert f'docplane_generated_projection_last_run_unixtime{{artifact="{escaped_artifact}"}}' in series
+    assert series[f'docplane_schema_catalogue_unlisted_schemas{{artifact="{escaped_artifact}"}}'] == "5"
+    for escaped_schema in expected_schemas:
+        key = f'docplane_schema_catalogue_unlisted_schema{{artifact="{escaped_artifact}",schema="{escaped_schema}"}}'
+        assert series[key] == "1"
+
+
+def test_coverage_check_is_reporting_only_and_never_widens_or_breaks_reconciliation(monkeypatch, tmp_path, capsys):
+    class Source:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    structure = {
+        "docplane": {
+            "comment": None,
+            "tables": {},
+            "views": {},
+            "enums": {},
+        }
+    }
+    structure_hash = schema_catalogue.fingerprint(structure)
+    config = schema_catalogue.projection.load_config(schema_catalogue.config_path("docplane"))
+    static_prov = {"environment": "unspecified", "source_identity": "unspecified"}
+    pages = schema_catalogue.render_pages("docplane", "docplane", structure, structure_hash, config, static_prov)
+    stored = {
+        "source_fingerprint": structure_hash,
+        "config_hash": schema_catalogue.projection.config_hash(config, static_prov),
+        "projection_contract_version": schema_catalogue.PROJECTION_CONTRACT_VERSION,
+    }
+    artifact = {
+        "artifact_id": "artifact-1",
+        "artifact_key": "schema-catalogue-docplane",
+        "source_entity_id": "database-1",
+        "version": 4,
+        "generator_version": schema_catalogue.GENERATOR_VERSION,
+        "projection_contract_version": schema_catalogue.PROJECTION_CONTRACT_VERSION,
+        "redaction_policy": "canonical",
+        "status": "DECLARED",
+        "target_page_paths": sorted(page["path"] for page in pages),
+    }
+    introspected_schemas: list[list[str]] = []
+
+    def fake_introspect(_conn, schemas):
+        introspected_schemas.append(list(schemas))
+        return structure
+
+    dsn_file = tmp_path / "dsn"
+    dsn_file.write_text("postgresql://catalogue.invalid/docs", encoding="utf-8")
+    token_file = tmp_path / "token"
+    token_file.write_text("not-printed", encoding="utf-8")
+
+    monkeypatch.setattr(schema_catalogue.psycopg2, "connect", lambda **_params: Source())
+    monkeypatch.setattr(schema_catalogue, "introspect", fake_introspect)
+    monkeypatch.setattr(schema_catalogue, "source_metadata", lambda *_: {
+        "database_name": "docs", "server_version": "16.0",
+    })
+    monkeypatch.setattr(schema_catalogue, "ensure_entities", lambda *_: {
+        "database_id": "database-1", "schema_ids": {"docplane": "schema-1"}, "stale_schema_ids": [],
+    })
+    monkeypatch.setattr(schema_catalogue, "current_artifact", lambda *_: artifact)
+    monkeypatch.setattr(schema_catalogue, "last_generation_fingerprint", lambda *_: structure_hash)
+    monkeypatch.setattr(schema_catalogue, "last_generation_observation_id", lambda *_: "generation-obs-1")
+    monkeypatch.setattr(schema_catalogue, "current_projection", lambda *_: stored)
+    monkeypatch.setattr(
+        schema_catalogue, "page_ids_for_paths",
+        lambda _client, paths: {path: f"id-{index}" for index, path in enumerate(paths)},
+    )
+    monkeypatch.setattr(schema_catalogue, "reconcile_catalogues", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        schema_catalogue, "publish_pages",
+        lambda *_a, **_k: pytest.fail("coverage reporting must never trigger publication"),
+    )
+    monkeypatch.setattr(
+        schema_catalogue, "publish_projection",
+        lambda *_a, **_k: pytest.fail("coverage reporting must never rewrite projection"),
+    )
+    monkeypatch.setattr(
+        schema_catalogue, "emit_generation",
+        lambda *_a, **_k: pytest.fail("coverage reporting must never emit generation"),
+    )
+    monkeypatch.setenv("CATALOGUE_SOURCE_DSN_FILE", str(dsn_file))
+    monkeypatch.setenv("DOCPLANE_SCHEMA_CATALOGUE_TOKEN_FILE", str(token_file))
+    monkeypatch.delenv("CATALOGUE_SOURCE_DSN", raising=False)
+    monkeypatch.delenv("DOCPLANE_SCHEMA_CATALOGUE_TOKEN", raising=False)
+    monkeypatch.setenv("CATALOGUE_DB_KEY", "docplane")
+    monkeypatch.setenv("CATALOGUE_SCHEMAS", "docplane")
+    monkeypatch.setenv("DOCPLANE_API", "https://docplane.invalid")
+    monkeypatch.delenv("CATALOGUE_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("CATALOGUE_SOURCE_IDENTITY", raising=False)
+    monkeypatch.delenv("CATALOGUE_CONFIG", raising=False)
+    monkeypatch.delenv("CATALOGUE_LEDGER_TABLE", raising=False)
+    monkeypatch.delenv("CATALOGUE_SCHEMAS_IGNORED", raising=False)
+
+    # 1. Coverage read failure never fails the run and omits coverage metrics (unknown).
+    def broken_coverage(_conn):
+        raise RuntimeError("pg_namespace blocked")
+
+    monkeypatch.setattr(schema_catalogue, "database_schemas", broken_coverage)
+    target = tmp_path / "coverage.prom"
+    assert schema_catalogue.main(["--metrics-file", str(target)]) == 0
+    captured = capsys.readouterr()
+    assert "metric not emitted" in captured.err
+    series = _series(target)
+    assert series['docplane_generated_projection_drift{artifact="schema-catalogue-docplane"}'] == "0"
+    assert series['docplane_generated_projection_reconcile_success{artifact="schema-catalogue-docplane"}'] == "1"
+    assert not any(k.startswith("docplane_schema_catalogue_unlisted") for k in series)
+
+    # 2. Unlisted schema with special characters is reported escaped without widening introspection.
+    monkeypatch.setattr(schema_catalogue, "database_schemas", lambda _conn: ["docplane", 'odd"schema\\1\nx'])
+    assert schema_catalogue.main(["--metrics-file", str(target)]) == 0
+    assert introspected_schemas == [["docplane"], ["docplane"]]
+    series = _series(target)
+    assert series['docplane_generated_projection_reconcile_success{artifact="schema-catalogue-docplane"}'] == "1"
+    assert series['docplane_schema_catalogue_unlisted_schemas{artifact="schema-catalogue-docplane"}'] == "1"
+    assert series['docplane_schema_catalogue_unlisted_schema{artifact="schema-catalogue-docplane",schema="odd\\"schema\\\\1\\nx"}'] == "1"
 
