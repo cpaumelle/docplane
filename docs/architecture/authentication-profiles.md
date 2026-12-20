@@ -110,6 +110,14 @@ writes only what its scope names. docs-api enforces this; the client cannot wide
   authors and the event ledger carry its `principal_id`. `GET /api/v1/me` reports
   `authorization_mode` and `write_scope`.
 
+### Scope belongs to the credential, not the host
+
+A scoped contributor's limits apply to its own token. Under `private_fabric`, self-issue needs no
+existing credential, only a request through the front's self-issue route, so a client whose network
+path reaches that route can mint a separate general `AGENT` contributor token beside its scoped one.
+A scope is therefore a guarantee only where self-issue is off (`managed`, the default) or where
+[admission is narrowed](#narrowing-self-issue-admission) so the scoped client's host cannot self-issue.
+
 ### Closed request bodies
 
 `POST /api/v1/bootstrap/principals` refuses unknown fields with `422` (`extra_forbidden`, naming the
