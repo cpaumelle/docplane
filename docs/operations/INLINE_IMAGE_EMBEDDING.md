@@ -47,31 +47,49 @@ python3 scripts/embed_image.py inline page.md --copy
 python3 scripts/embed_image.py inline page.md --write
 ```
 
-External URLs (`http://`, `https://`, `data:`) and links inside fenced code blocks
-(```` ``` ```` and `~~~`) are left untouched. Missing local image targets fail closed
-unless `--ignore-missing` is explicitly passed.
+The Markdown scanner leaves non-image and remote constructs untouched:
+- fenced code blocks (```` ``` ```` and `~~~`) and indented code blocks;
+- single- and multi-backtick CommonMark inline code spans;
+- backslash-escaped image syntax (`\![alt](...)`, `![alt]\(...)`);
+- single- and multi-line HTML comments (`<!-- ... -->`);
+- protocol-relative URLs (`//...`), external URI schemes (`http://`, `https://`, `data:`, etc.), and fragment links (`#...`).
+
+Balanced parentheses in local paths (e.g. `board_(v2).png`), angle-bracketed paths
+(`<dir/my photo.png>`), optional image titles, and images wrapped inside links
+(`[![thumb](thumb.png)](https://example.com)`) are supported. Missing local image
+targets fail closed unless `--ignore-missing` is explicitly passed.
 
 ### 3. Publish directly to an existing DocPlane page (revision-bound)
 
-The `publish` subcommand resolves the page's current `resource_id` and `revision`,
-inlines local images in memory, and replaces the page via
-`POST /api/v1/pages/{resource_id}/replace` with `expected_revision` and a fresh
-`Idempotency-Key`. The contributor token is resolved exclusively through
-`scripts/secret_source.py` (`DOCPLANE_TOKEN_FILE` preferred; never passed in argv).
+The `publish` subcommand resolves the target page via `GET /api/v1/resolve?path=...`
+(requiring a unique match) and replaces it via `POST /api/v1/pages/{resource_id}/replace`
+with an explicit `expected_revision` and `Idempotency-Key`.
+
+- **Revision binding:** Dry-run preview fetches `GET /api/v1/pages/{resource_id}?view=edit_context`
+  and prints `current_revision` and `current_version`. Applying a write (`--apply`)
+  **requires `--expected-revision <rev>`** from that preview or the author's original
+  read; the CLI never fetches and silently substitutes the latest revision. If another
+  writer updated the page concurrently, DocPlane returns `409` (`PAGE_REVISION_STALE`)
+  and the concurrent revision is left untouched.
+- **Redirect refusal:** Authenticated API requests refuse all HTTP `3xx` redirects so
+  bearer credentials can never be forwarded to another origin.
+- **Secret handling:** The contributor token is resolved exclusively through
+  `scripts/secret_source.py` (`DOCPLANE_TOKEN_FILE` preferred; never passed in argv).
 
 ```bash
 export DOCPLANE_TOKEN_FILE=/run/secrets/docplane-contributor-token
 
-# Dry-run (default): resolves resource_id and expected_revision without writing
+# Step 1 — Dry-run preview: resolves resource_id and current_revision without writing
 python3 scripts/embed_image.py publish page.md \
   --url https://docs.example.internal \
   --page reference/board.md \
   --purpose "Embed annotated board photo"
 
-# Apply the replacement
+# Step 2 — Apply bound to the exact revision observed in step 1 (or your original read)
 python3 scripts/embed_image.py publish page.md \
   --url https://docs.example.internal \
   --page reference/board.md \
   --purpose "Embed annotated board photo" \
+  --expected-revision <revision-from-preview> \
   --apply
 ```

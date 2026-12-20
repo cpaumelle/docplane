@@ -14,10 +14,15 @@ Subcommands
            data URIs. Dry-run by default; pass ``--write``, ``-o FILE``, or
            ``--copy`` to emit output.
   publish  Inline local images in a Markdown file and publish the resulting
-           content to an existing DocPlane page via ``POST /api/v1/pages/{id}/replace``
-           using ``expected_revision`` and ``Idempotency-Key``. Dry-run by default;
-           pass ``--apply`` to mutate. Token is resolved exclusively through
-           ``scripts/secret_source.py`` (``DOCPLANE_TOKEN_FILE`` / ``DOCPLANE_TOKEN``).
+           content to an existing DocPlane page via
+           ``POST /api/v1/pages/{resource_id}/replace``. Dry-run by default:
+           resolves the page and displays ``resource_id`` and ``current_revision``.
+           Passing ``--apply`` REQUIRES an explicit ``--expected-revision``
+           (from the preview or the author's original read) and never silently
+           substitutes the latest revision. All authenticated API calls refuse
+           HTTP redirects to prevent cross-origin bearer forwarding. Token is
+           resolved exclusively through ``scripts/secret_source.py``
+           (``DOCPLANE_TOKEN_FILE`` / ``DOCPLANE_TOKEN``).
 
 Encoders
 --------
@@ -28,7 +33,8 @@ resizing. Never upscales images narrower than ``--max-width``.
 Exit codes
 ----------
   0  success
-  1  operational failure (size cap exceeded, missing image, stale revision, API error)
+  1  operational failure (size cap exceeded, missing image, stale revision,
+     redirect refused, API error)
   2  usage, validation, or missing-encoder error
 """
 from __future__ import annotations
@@ -56,7 +62,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-
 DEFAULT_MAX_WIDTH = 1200
 DEFAULT_QUALITY = 82
 DEFAULT_MAX_BYTES = 250_000
@@ -65,15 +70,8 @@ DEFAULT_TIMEOUT_SECONDS = 180
 SUPPORTED_ENCODERS = ("auto", "cwebp", "pillow", "ffmpeg", "passthrough")
 
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
-# Matches ![alt](target) or ![alt](target "title") without crossing newlines.
-# Supports optional angle brackets around paths with spaces: ![alt](<my file.png>)
-_IMAGE_RE = re.compile(
-    r"!\[(?P<alt>(?:\\.|[^\]\n])*)\]\("
-    r"(?P<target><[^>\n]+>|[^\s)\n]+)"
-    r'(?P<title>[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'))?'
-    r"\)"
-)
-_EXTERNAL_PREFIXES = ("http://", "https://", "data:", "mailto:", "#")
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:")
+_LIST_ITEM_RE = re.compile(r"^[ ]*(?:[-+*]|\d+[.)])[ \t]")
 
 
 class EmbedError(RuntimeError):
@@ -150,7 +148,7 @@ def read_image_dimensions(data: bytes) -> tuple[Optional[int], Optional[int]]:
             h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
             return w, h
 
-    # JPEG: SOI (FFD8), then walk markers until SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15
+    # JPEG: SOI (FFD8), walk markers until SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15
     if len(data) >= 4 and data[:2] == b"\xff\xd8":
         i = 2
         n = len(data)
@@ -231,7 +229,6 @@ def detect_encoder(
             raise UsageError("ffmpeg not found on PATH")
         return "ffmpeg"
 
-    # auto mode
     if which("cwebp"):
         return "cwebp"
     if has_pillow():
@@ -330,7 +327,7 @@ def encode_image_to_webp(
 
     src_w, src_h = read_image_dimensions(raw)
     src_is_webp = is_webp_bytes(raw)
-    # Never upscale: resize only when max_width > 0 and source is wider (or width unknown for non-webp)
+    # Never upscale: resize only when max_width > 0 and source is wider (or width unknown)
     if max_width == 0:
         resize_width = None
     elif src_w is not None:
@@ -386,14 +383,218 @@ def encode_image_to_webp(
 
 
 def _is_external_target(target: str) -> bool:
-    lower = target.lower()
-    return any(lower.startswith(prefix) for prefix in _EXTERNAL_PREFIXES)
+    """Return True for protocol-relative URLs, URI schemes, and fragment-only links."""
+    stripped = target.strip()
+    if not stripped:
+        return True
+    if stripped.startswith("//") or stripped.startswith("#"):
+        return True
+    # Any RFC 3986 scheme of length >= 2 (http:, https:, data:, mailto:, ftp:, docplane:, ...)
+    # Single-letter prefixes (e.g. C:\...) are not treated as URL schemes.
+    if _URI_SCHEME_RE.match(stripped):
+        return True
+    return False
 
 
-def _unwrap_target(raw_target: str) -> str:
-    if raw_target.startswith("<") and raw_target.endswith(">"):
-        return raw_target[1:-1]
-    return raw_target
+def _is_escaped(text: str, pos: int) -> bool:
+    """Return True if the character at ``pos`` is preceded by an odd run of backslashes."""
+    backslashes = 0
+    k = pos - 1
+    while k >= 0 and text[k] == "\\":
+        backslashes += 1
+        k -= 1
+    return (backslashes % 2) == 1
+
+
+def _find_closing_backticks(text: str, start: int, tick_len: int) -> Optional[int]:
+    """Find the end index (exclusive) of a CommonMark inline code span opened with ``tick_len`` backticks."""
+    n = len(text)
+    i = start
+    while i < n:
+        if text[i] == "`":
+            run_end = i
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            if (run_end - i) == tick_len:
+                return run_end
+            i = run_end
+        else:
+            i += 1
+    return None
+
+
+def _parse_inline_image(text: str, bang_pos: int) -> Optional[tuple[int, str, str, str]]:
+    """Parse ``![alt](target [title])`` starting at ``bang_pos``.
+
+    Returns ``(end_pos, alt, target, title_with_leading_space)`` or ``None`` if not a valid
+    inline Markdown image construct. Handles escaped brackets, balanced parentheses in
+    unquoted destinations, angle-bracketed destinations (spaces allowed), and optional
+    double-quoted, single-quoted, or parenthesised titles.
+    """
+    n = len(text)
+    if bang_pos + 1 >= n or text[bang_pos] != "!" or text[bang_pos + 1] != "[":
+        return None
+    if _is_escaped(text, bang_pos):
+        return None
+
+    # Parse alt text up to matching unescaped ']' (supporting nested [...] and inline code spans)
+    i = bang_pos + 2
+    bracket_depth = 1
+    while i < n and bracket_depth > 0:
+        ch = text[i]
+        if ch == "\n":
+            return None
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            tick_end = i
+            while tick_end < n and text[tick_end] == "`":
+                tick_end += 1
+            closed = _find_closing_backticks(text, tick_end, tick_end - i)
+            i = closed if closed is not None else tick_end
+            continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+            if bracket_depth == 0:
+                break
+        i += 1
+    if bracket_depth != 0:
+        return None
+
+    alt = text[bang_pos + 2 : i]
+    close_bracket = i
+    # Inline image requires '(' immediately following ']' (unescaped)
+    if close_bracket + 1 >= n or text[close_bracket + 1] != "(":
+        return None
+
+    j = close_bracket + 2
+    # Skip optional horizontal whitespace after '('
+    while j < n and text[j] in (" ", "\t"):
+        j += 1
+    if j >= n or text[j] == "\n":
+        return None
+
+    # Parse destination: either <...> or bare token with balanced parentheses
+    if text[j] == "<":
+        dest_start = j + 1
+        j = dest_start
+        while j < n and text[j] not in (">", "\n"):
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            j += 1
+        if j >= n or text[j] != ">":
+            return None
+        target = text[dest_start:j]
+        j += 1
+    else:
+        dest_start = j
+        paren_depth = 0
+        while j < n:
+            ch = text[j]
+            if ch in (" ", "\t", "\n", "\r"):
+                break
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+            j += 1
+        if paren_depth != 0 or j == dest_start:
+            return None
+        target = text[dest_start:j]
+
+    # Optional whitespace + optional title before closing ')'
+    ws_start = j
+    while j < n and text[j] in (" ", "\t"):
+        j += 1
+    if j >= n:
+        return None
+
+    title = ""
+    if text[j] != ")":
+        if j == ws_start:
+            # No whitespace separating destination from trailing junk
+            return None
+        quote = text[j]
+        if quote not in ('"', "'", "("):
+            return None
+        close_quote = ")" if quote == "(" else quote
+        title_start = ws_start
+        j += 1
+        while j < n and text[j] != close_quote:
+            if text[j] == "\n":
+                return None
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            j += 1
+        if j >= n or text[j] != close_quote:
+            return None
+        j += 1
+        title = text[title_start:j]
+        while j < n and text[j] in (" ", "\t"):
+            j += 1
+
+    if j >= n or text[j] != ")":
+        return None
+
+    return j + 1, alt, target, title
+
+
+def _rewrite_paragraph_block(
+    block: str,
+    replace_image: Callable[[str, str, str, str], str],
+) -> str:
+    """Scan a non-code block, preserving inline code spans, HTML comments, and escapes."""
+    out: list[str] = []
+    n = len(block)
+    i = 0
+    while i < n:
+        # HTML comment: <!-- ... -->
+        if block.startswith("<!--", i) and not _is_escaped(block, i):
+            end = block.find("-->", i + 4)
+            if end != -1:
+                out.append(block[i : end + 3])
+                i = end + 3
+                continue
+
+        # CommonMark inline code span: N backticks closed by exact N backticks
+        if block[i] == "`" and not _is_escaped(block, i):
+            tick_end = i
+            while tick_end < n and block[tick_end] == "`":
+                tick_end += 1
+            tick_len = tick_end - i
+            closed = _find_closing_backticks(block, tick_end, tick_len)
+            if closed is not None:
+                out.append(block[i:closed])
+                i = closed
+                continue
+            # Unclosed backtick run is literal text
+            out.append(block[i:tick_end])
+            i = tick_end
+            continue
+
+        # Inline Markdown image: ![alt](target [title])
+        if block[i] == "!":
+            parsed = _parse_inline_image(block, i)
+            if parsed is not None:
+                end_pos, alt, target, title = parsed
+                raw_match = block[i:end_pos]
+                out.append(replace_image(raw_match, alt, target, title))
+                i = end_pos
+                continue
+
+        out.append(block[i])
+        i += 1
+    return "".join(out)
 
 
 def inline_markdown_images(
@@ -409,80 +610,137 @@ def inline_markdown_images(
 ) -> tuple[str, list[EncodedImage], list[str]]:
     """Replace local Markdown image links with inline WebP data URIs.
 
-    Skips fenced code blocks (````` ``` ````` and ``~~~``) and external/data URIs.
+    Preserves fenced code blocks (````` ``` ````` and ``~~~``), indented code blocks,
+    CommonMark inline code spans (single- and multi-backtick, including across line
+    breaks within a paragraph), HTML comments, backslash-escaped image syntax,
+    protocol-relative URLs (``//...``), and external/data URI schemes.
+
     Returns ``(rewritten_markdown, embedded_items, skipped_missing_paths)``.
     """
     embedded: list[EncodedImage] = []
     skipped_missing: list[str] = []
     cache: dict[Path, EncodedImage] = {}
+    _encode = encode_fn if encode_fn is not None else encode_image_to_webp
 
-    out_lines: list[str] = []
+    def _replace(raw_match: str, alt: str, target: str, title: str) -> str:
+        if _is_external_target(target):
+            return raw_match
+
+        resolved = (base_dir / target).resolve()
+        if not resolved.is_file():
+            if ignore_missing:
+                skipped_missing.append(target)
+                return raw_match
+            raise EmbedError(f"referenced local image not found: {target} (resolved {resolved})")
+
+        cached = cache.get(resolved)
+        if cached is None:
+            cached = _encode(
+                resolved,
+                alt=alt,
+                max_width=max_width,
+                quality=quality,
+                max_bytes=max_bytes,
+                encoder=encoder,
+            )
+            cache[resolved] = cached
+        item = EncodedImage(
+            source=cached.source,
+            alt=alt,
+            encoder=cached.encoder,
+            source_bytes=cached.source_bytes,
+            webp_bytes=cached.webp_bytes,
+            base64_chars=cached.base64_chars,
+            source_width=cached.source_width,
+            source_height=cached.source_height,
+            output_width=cached.output_width,
+            output_height=cached.output_height,
+            data_uri=cached.data_uri,
+        )
+        embedded.append(item)
+        return item.markdown(title=title)
+
+    out_chunks: list[str] = []
+    para_lines: list[str] = []
+
+    def _flush_para() -> None:
+        if para_lines:
+            out_chunks.append(_rewrite_paragraph_block("".join(para_lines), _replace))
+            para_lines.clear()
+
     fence_char: Optional[str] = None
     fence_len = 0
+    in_html_comment = False
+    in_indented_code = False
+    prev_was_blank = True
 
     for line in markdown.splitlines(keepends=True):
-        m_fence = _FENCE_RE.match(line)
-        if m_fence:
-            marker = m_fence.group(1)
-            if fence_char is None:
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len and line[m_fence.end():].strip() == "":
+        # Continue fenced code block
+        if fence_char is not None:
+            out_chunks.append(line)
+            m_close = _FENCE_RE.match(line)
+            if (
+                m_close
+                and m_close.group(1)[0] == fence_char
+                and len(m_close.group(1)) >= fence_len
+                and line[m_close.end() :].strip() == ""
+            ):
                 fence_char = None
                 fence_len = 0
-            out_lines.append(line)
+                prev_was_blank = False
             continue
 
-        if fence_char is not None:
-            out_lines.append(line)
+        # Continue multi-line HTML comment
+        if in_html_comment:
+            out_chunks.append(line)
+            if "-->" in line:
+                in_html_comment = False
+                prev_was_blank = False
             continue
 
-        def _replace(match: re.Match[str]) -> str:
-            alt = match.group("alt")
-            raw_target = match.group("target")
-            title = match.group("title") or ""
-            target = _unwrap_target(raw_target)
-            if _is_external_target(target):
-                return match.group(0)
+        is_blank = line.strip() == ""
+        if is_blank:
+            _flush_para()
+            in_indented_code = False
+            prev_was_blank = True
+            out_chunks.append(line)
+            continue
 
-            resolved = (base_dir / target).resolve()
-            if not resolved.is_file():
-                if ignore_missing:
-                    skipped_missing.append(target)
-                    return match.group(0)
-                raise EmbedError(f"referenced local image not found: {target} (resolved {resolved})")
+        # Start of fenced code block
+        m_fence = _FENCE_RE.match(line)
+        if m_fence:
+            _flush_para()
+            in_indented_code = False
+            fence_char = m_fence.group(1)[0]
+            fence_len = len(m_fence.group(1))
+            prev_was_blank = False
+            out_chunks.append(line)
+            continue
 
-            cached = cache.get(resolved)
-            if cached is None:
-                _enc = encode_fn if encode_fn is not None else encode_image_to_webp
-                cached = _enc(
-                    resolved,
-                    alt=alt,
-                    max_width=max_width,
-                    quality=quality,
-                    max_bytes=max_bytes,
-                    encoder=encoder,
-                )
-                cache[resolved] = cached
-            item = EncodedImage(
-                source=cached.source,
-                alt=alt,
-                encoder=cached.encoder,
-                source_bytes=cached.source_bytes,
-                webp_bytes=cached.webp_bytes,
-                base64_chars=cached.base64_chars,
-                source_width=cached.source_width,
-                source_height=cached.source_height,
-                output_width=cached.output_width,
-                output_height=cached.output_height,
-                data_uri=cached.data_uri,
-            )
-            embedded.append(item)
-            return item.markdown(title=title)
+        # Indented code block (4+ leading spaces or leading tab after blank line or previous indented code)
+        is_indented = (line.startswith("    ") or line.startswith("\t")) and not _LIST_ITEM_RE.match(line)
+        if (prev_was_blank or in_indented_code) and is_indented:
+            _flush_para()
+            in_indented_code = True
+            prev_was_blank = False
+            out_chunks.append(line)
+            continue
 
-        out_lines.append(_IMAGE_RE.sub(_replace, line))
+        in_indented_code = False
+        prev_was_blank = False
 
-    return "".join(out_lines), embedded, skipped_missing
+        # Start of multi-line HTML comment on its own line
+        stripped = line.lstrip(" ")
+        if stripped.startswith("<!--") and "-->" not in stripped[4:]:
+            _flush_para()
+            in_html_comment = True
+            out_chunks.append(line)
+            continue
+
+        para_lines.append(line)
+
+    _flush_para()
+    return "".join(out_chunks), embedded, skipped_missing
 
 
 def copy_to_clipboard(
@@ -534,6 +792,67 @@ def _build_ssl_context(ca_file: Optional[str]) -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+class _RejectRedirectsHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every HTTP redirect so bearer credentials are never forwarded."""
+
+    def _refuse(self, req, fp, code, headers, newurl=None):
+        if fp is not None:
+            try:
+                fp.read()
+                fp.close()
+            except Exception:
+                pass
+        location = (headers.get("Location") if headers else None) or newurl or "(none)"
+        raise EmbedError(
+            f"HTTP {code} redirect refused for {req.get_method()} {req.full_url} "
+            f"(Location: {location!r}); authenticated API calls do not follow redirects."
+        )
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._refuse(req, fp, code, headers, newurl)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        self._refuse(req, fp, code, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _format_api_error(status: int, method: str, url: str, err_body: str) -> str:
+    """Extract structured FastAPI/DocPlane error codes (including nested PAGE_REVISION_STALE)."""
+    try:
+        parsed = json.loads(err_body)
+    except json.JSONDecodeError:
+        return f"HTTP {status} on {method} {url}: {err_body[:300]}"
+
+    detail = parsed.get("detail") if isinstance(parsed, dict) else None
+    if isinstance(detail, dict):
+        code = detail.get("code") or detail.get("error_code") or ""
+        msg = detail.get("message") or ""
+        validation = detail.get("validation")
+        if isinstance(validation, dict):
+            errors = validation.get("errors") or []
+            if errors and isinstance(errors[0], dict):
+                first = errors[0]
+                nested_code = first.get("code") or ""
+                nested_msg = first.get("message") or ""
+                extra = []
+                if first.get("expected") is not None:
+                    extra.append(f"expected={first['expected']}")
+                if first.get("current") is not None:
+                    extra.append(f"current={first['current']}")
+                suffix = f" ({', '.join(extra)})" if extra else ""
+                combined_code = f"{code}/{nested_code}" if (code and nested_code) else (nested_code or code)
+                return f"HTTP {status} {combined_code} on {method} {url}: {nested_msg or msg}{suffix}".strip()
+        return f"HTTP {status} {code} on {method} {url}: {msg or detail}".strip()
+
+    if isinstance(parsed, dict):
+        code = parsed.get("error_code") or parsed.get("code") or ""
+        msg = parsed.get("message") or (detail if isinstance(detail, str) else "") or err_body[:300]
+        return f"HTTP {status} {code} on {method} {url}: {msg}".strip()
+
+    return f"HTTP {status} on {method} {url}: {err_body[:300]}"
+
+
 def _http_json(
     method: str,
     url: str,
@@ -555,22 +874,44 @@ def _http_json(
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
 
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ssl_context),
+        _RejectRedirectsHandler(),
+    )
     req = urllib.request.Request(url, data=payload, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, context=ssl_context, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
+    except EmbedError:
+        raise
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(err_body)
-        except json.JSONDecodeError:
-            parsed = {"detail": err_body[:400]}
-        code = parsed.get("error_code") or parsed.get("code") or ""
-        msg = parsed.get("message") or parsed.get("detail") or err_body[:300]
-        raise EmbedError(f"HTTP {exc.code} {code} on {method} {url}: {msg}".strip()) from exc
+        raise EmbedError(_format_api_error(exc.code, method, url, err_body)) from exc
     except urllib.error.URLError as exc:
         raise EmbedError(f"request failed for {method} {url}: {exc.reason}") from exc
+
+
+def _extract_unique_resolved_page(resolved: dict, page_path: str) -> dict:
+    """Parse ``GET /api/v1/resolve?path=...`` (``{matches, count, unique}``)."""
+    matches = resolved.get("matches")
+    if not isinstance(matches, list):
+        raise EmbedError(
+            f"unexpected /api/v1/resolve response for {page_path!r}: missing 'matches' list"
+        )
+    if len(matches) == 0:
+        raise EmbedError(f"page not found via /api/v1/resolve: {page_path!r}")
+    if len(matches) > 1 or resolved.get("unique") is False:
+        raise EmbedError(
+            f"ambiguous /api/v1/resolve response for {page_path!r}: {len(matches)} matches"
+        )
+    match = matches[0]
+    if not isinstance(match, dict) or not match.get("resource_id"):
+        raise EmbedError(
+            f"invalid /api/v1/resolve match for {page_path!r}: missing 'resource_id'"
+        )
+    return match
 
 
 def publish_markdown_page(
@@ -581,47 +922,71 @@ def publish_markdown_page(
     purpose: str,
     apply: bool,
     token: str,
+    expected_revision: Optional[str] = None,
     ca_file: Optional[str] = None,
     idempotency_key: Optional[str] = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     http_json: Optional[Callable[..., tuple[int, dict]]] = None,
 ) -> dict:
-    """Resolve ``page_path`` on DocPlane and optionally replace it bound to its current revision."""
+    """Resolve ``page_path`` on DocPlane and optionally replace it bound to an explicit revision.
+
+    - Dry-run (``apply=False``): resolves the page via ``GET /api/v1/resolve`` and
+      reads ``GET /api/v1/pages/{resource_id}?view=edit_context`` to report the
+      current ``resource_id``, ``current_revision``, and ``current_version``. If
+      ``expected_revision`` is also supplied in dry-run and does not match the
+      live revision, fails closed with ``PAGE_REVISION_STALE``.
+    - Apply (``apply=True``): REQUIRES a non-empty caller-supplied
+      ``expected_revision`` (never substitutes the latest server revision) and
+      submits ``POST /api/v1/pages/{resource_id}/replace`` with that exact
+      ``expected_revision`` and ``Idempotency-Key``.
+    """
     requester = http_json if http_json is not None else _http_json
     root = base_url.rstrip("/")
     ctx = _build_ssl_context(ca_file)
 
+    pinned_rev = expected_revision.strip() if expected_revision is not None else ""
+    if apply and not pinned_rev:
+        raise UsageError(
+            "--apply requires --expected-revision <rev> (from a dry-run preview or your "
+            "original page read); refusing to fetch and substitute the latest revision."
+        )
+
     resolve_url = f"{root}/api/v1/resolve?{urllib.parse.urlencode({'path': page_path})}"
     _, resolved = requester("GET", resolve_url, token=token, ssl_context=ctx, timeout=timeout)
-    resource_id = resolved.get("resource_id")
-    if not resource_id:
-        raise EmbedError(f"could not resolve page {page_path!r}: missing resource_id")
+    resolved_page = _extract_unique_resolved_page(resolved, page_path)
+    resource_id = str(resolved_page["resource_id"])
 
-    edit_url = f"{root}/api/v1/pages/{urllib.parse.quote(str(resource_id), safe='')}" "?view=edit_context"
-    _, edit_ctx = requester("GET", edit_url, token=token, ssl_context=ctx, timeout=timeout)
-    expected_revision = edit_ctx.get("revision") or (edit_ctx.get("page") or {}).get("revision")
-    if not expected_revision:
-        raise EmbedError(f"could not determine current revision for {page_path!r} ({resource_id})")
+    if not apply:
+        edit_url = (
+            f"{root}/api/v1/pages/{urllib.parse.quote(resource_id, safe='')}?view=edit_context"
+        )
+        _, edit_ctx = requester("GET", edit_url, token=token, ssl_context=ctx, timeout=timeout)
+        current_revision = edit_ctx.get("revision")
+        if not current_revision:
+            raise EmbedError(f"could not determine current revision for {page_path!r} ({resource_id})")
+        if pinned_rev and pinned_rev != current_revision:
+            raise EmbedError(
+                f"PAGE_REVISION_STALE during preview for {page_path!r}: "
+                f"expected={pinned_rev}, current={current_revision}"
+            )
+        return {
+            "mode": "dry_run",
+            "page_path": page_path,
+            "resource_id": resource_id,
+            "current_revision": current_revision,
+            "current_version": edit_ctx.get("version"),
+            "expected_revision": pinned_rev or current_revision,
+            "content_bytes": len(content.encode("utf-8")),
+        }
 
     idem_key = idempotency_key or str(uuid.uuid4())
-    receipt = {
-        "mode": "apply" if apply else "dry_run",
-        "page_path": page_path,
-        "resource_id": resource_id,
-        "expected_revision": expected_revision,
-        "content_bytes": len(content.encode("utf-8")),
-        "idempotency_key": idem_key,
-    }
-    if not apply:
-        return receipt
-
-    replace_url = f"{root}/api/v1/pages/{urllib.parse.quote(str(resource_id), safe='')}/replace"
+    replace_url = f"{root}/api/v1/pages/{urllib.parse.quote(resource_id, safe='')}/replace"
     _, result = requester(
         "POST",
         replace_url,
         token=token,
         body={
-            "expected_revision": expected_revision,
+            "expected_revision": pinned_rev,
             "content": content,
             "purpose": purpose,
         },
@@ -629,8 +994,15 @@ def publish_markdown_page(
         ssl_context=ctx,
         timeout=timeout,
     )
-    receipt["result"] = result
-    return receipt
+    return {
+        "mode": "apply",
+        "page_path": page_path,
+        "resource_id": resource_id,
+        "expected_revision": pinned_rev,
+        "content_bytes": len(content.encode("utf-8")),
+        "idempotency_key": idem_key,
+        "result": result,
+    }
 
 
 def _add_encoding_args(parser: argparse.ArgumentParser) -> None:
@@ -694,18 +1066,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pub = sub.add_parser(
         "publish",
-        help="Inline local images and replace an existing DocPlane page (dry-run by default; requires --apply).",
+        help=(
+            "Inline local images and replace an existing DocPlane page "
+            "(dry-run by default; --apply requires --expected-revision)."
+        ),
     )
     p_pub.add_argument("markdown", type=Path, help="Local Markdown file to inline and publish.")
     p_pub.add_argument("--url", required=True, help="DocPlane base URL (e.g. https://docs.example.internal).")
     p_pub.add_argument("--page", required=True, help="Canonical DocPlane page path (e.g. reference/board.md).")
     p_pub.add_argument("--purpose", required=True, help="Audit purpose recorded with the replacement.")
+    p_pub.add_argument(
+        "--expected-revision",
+        default=None,
+        help="Explicit page revision the content was prepared against (REQUIRED with --apply).",
+    )
     p_pub.add_argument("--base-dir", type=Path, default=None, help="Base directory for relative image paths.")
     p_pub.add_argument("--ca-file", default=None, help="Optional CA bundle file for HTTPS verification.")
     p_pub.add_argument("--idempotency-key", default=None, help="Optional explicit Idempotency-Key UUID.")
     p_pub.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="HTTP timeout in seconds.")
     p_pub.add_argument("--ignore-missing", action="store_true", help="Leave missing local image links untouched.")
-    p_pub.add_argument("--apply", action="store_true", help="Actually publish the replacement (default is dry-run).")
+    p_pub.add_argument(
+        "--apply",
+        action="store_true",
+        help="Publish the replacement (requires --expected-revision; default is dry-run).",
+    )
     _add_encoding_args(p_pub)
 
     return parser
@@ -814,6 +1198,11 @@ def _cmd_inline(args: argparse.Namespace) -> int:
 
 
 def _cmd_publish(args: argparse.Namespace) -> int:
+    if args.apply and not (args.expected_revision and args.expected_revision.strip()):
+        raise UsageError(
+            "--apply requires --expected-revision <rev> (from a dry-run preview or your "
+            "original page read); refusing to fetch and substitute the latest revision."
+        )
     if not args.markdown.is_file():
         raise EmbedError(f"Markdown file not found: {args.markdown}")
 
@@ -843,6 +1232,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         purpose=args.purpose,
         apply=args.apply,
         token=token,
+        expected_revision=args.expected_revision,
         ca_file=args.ca_file,
         idempotency_key=args.idempotency_key,
         timeout=args.timeout,
@@ -861,7 +1251,10 @@ def _cmd_publish(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         if not args.apply:
-            print("  dry-run only; pass --apply to publish.", file=sys.stderr)
+            print(
+                f"  dry-run only; re-run with --expected-revision {pub['current_revision']} --apply to publish.",
+                file=sys.stderr,
+            )
     return 0
 
 

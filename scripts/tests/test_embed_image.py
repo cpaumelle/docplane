@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import base64
+import http.server
 import json
 import struct
 import subprocess
 import sys
+import threading
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -163,9 +166,11 @@ def test_encode_enforces_max_bytes_and_validates_webp(tmp_path: Path):
         )
 
 
-def test_inline_markdown_skips_fences_and_external_urls_and_preserves_titles(tmp_path: Path):
+def test_inline_markdown_preserves_code_spans_escapes_comments_and_external_urls(tmp_path: Path):
     img1 = tmp_path / "board.webp"
     img1.write_bytes(_make_webp_vp8x(500, 300))
+    img_paren = tmp_path / "board_(v2).webp"
+    img_paren.write_bytes(_make_webp_vp8x(420, 220))
     sub = tmp_path / "sub"
     sub.mkdir()
     img2 = sub / "my photo.webp"
@@ -175,30 +180,61 @@ def test_inline_markdown_skips_fences_and_external_urls_and_preserves_titles(tmp
         "# Hardware\n\n"
         '![Board A](board.webp "Front view")\n'
         "![Board B](<sub/my photo.webp>)\n"
-        "![Remote](https://example.com/diagram.png)\n"
-        "![Already Inline](data:image/webp;base64,AAAA)\n"
+        "![Balanced Parens](board_(v2).webp)\n"
+        "[![Linked Thumb](board.webp)](https://example.com/page)\n"
+        "Double backslash before real image: \\\\![After Escaped Slash](board.webp)\n"
+        "Escaped bang stays literal: \\![Escaped Bang](missing-escaped.png)\n"
+        "Escaped paren stays literal: ![Escaped Paren]\\(missing-paren.png)\n"
+        "Inline code span: `![In Backtick](missing-inline-code.png)` and real ![After Code](board.webp)\n"
+        "Multi-backtick span: ``![In Double Tick](missing-double.png) `x` ``\n"
+        "Multi-line code span: `start\n![Across Line](missing-multiline.png)` end.\n"
+        "Protocol-relative URL: ![CDN](//cdn.example.com/diagram.png) and ![CDN Angle](<//cdn.example.com/a b.png>)\n"
+        "External schemes: ![HTTP](https://example.com/d.png) ![Data](data:image/webp;base64,AAAA) ![DocPlane](docplane://pages/1)\n"
+        "HTML inline comment: <!-- ![Commented](missing-comment.png) -->\n\n"
+        "<!--\n"
+        "![Multiline Comment](missing-ml-comment.png)\n"
+        "-->\n\n"
+        "    ![Indented Code Block](missing-indented.png)\n\n"
         "```markdown\n"
-        "![Inside Backtick Fence](board.webp)\n"
+        "![Inside Backtick Fence](missing-fence1.png)\n"
         "```\n"
         "~~~\n"
-        "![Inside Tilde Fence](missing-inside-fence.png)\n"
+        "![Inside Tilde Fence](missing-fence2.png)\n"
         "~~~\n"
-        "![Board Again](board.webp)\n"
     )
 
     rewritten, embedded, skipped = embed_image.inline_markdown_images(
         md, base_dir=tmp_path, max_width=0, encoder="passthrough"
     )
-    assert len(embedded) == 3
+    assert len(embedded) == 6
     assert skipped == []
+
+    # Inlined targets
     assert '![Board A](data:image/webp;base64,' in rewritten
     assert ' "Front view")' in rewritten
     assert "![Board B](data:image/webp;base64," in rewritten
-    assert "![Board Again](data:image/webp;base64," in rewritten
-    assert "![Remote](https://example.com/diagram.png)" in rewritten
-    assert "![Already Inline](data:image/webp;base64,AAAA)" in rewritten
-    assert "![Inside Backtick Fence](board.webp)" in rewritten
-    assert "![Inside Tilde Fence](missing-inside-fence.png)" in rewritten
+    assert "![Balanced Parens](data:image/webp;base64," in rewritten
+    assert "[![Linked Thumb](data:image/webp;base64," in rewritten
+    assert ")](https://example.com/page)" in rewritten
+    assert "\\\\![After Escaped Slash](data:image/webp;base64," in rewritten
+    assert "and real ![After Code](data:image/webp;base64," in rewritten
+
+    # Preserved constructs (none of these missing-*.png files exist; untouched proves preservation)
+    assert "\\![Escaped Bang](missing-escaped.png)" in rewritten
+    assert "![Escaped Paren]\\(missing-paren.png)" in rewritten
+    assert "`![In Backtick](missing-inline-code.png)`" in rewritten
+    assert "``![In Double Tick](missing-double.png) `x` ``" in rewritten
+    assert "`start\n![Across Line](missing-multiline.png)`" in rewritten
+    assert "![CDN](//cdn.example.com/diagram.png)" in rewritten
+    assert "![CDN Angle](<//cdn.example.com/a b.png>)" in rewritten
+    assert "![HTTP](https://example.com/d.png)" in rewritten
+    assert "![Data](data:image/webp;base64,AAAA)" in rewritten
+    assert "![DocPlane](docplane://pages/1)" in rewritten
+    assert "<!-- ![Commented](missing-comment.png) -->" in rewritten
+    assert "![Multiline Comment](missing-ml-comment.png)" in rewritten
+    assert "    ![Indented Code Block](missing-indented.png)" in rewritten
+    assert "![Inside Backtick Fence](missing-fence1.png)" in rewritten
+    assert "![Inside Tilde Fence](missing-fence2.png)" in rewritten
 
 
 def test_inline_cli_dry_run_vs_write_and_missing_fail_closed(tmp_path: Path, capsys):
@@ -249,36 +285,192 @@ def test_copy_to_clipboard_selects_available_tool():
     assert captured["input"] == "![x](data:image/webp;base64,AA==)"
 
 
-def test_publish_uses_secret_file_contract_and_dry_run_default(tmp_path: Path, monkeypatch, capsys):
-    sentinel = "dp_live_SENTINEL_NEVER_LOG_ME_987654321"
+class _StatefulDocPlaneServer:
+    """In-process HTTP server matching the real docs-api resolve/edit_context/replace contracts."""
+
+    def __init__(self, expected_token: str):
+        self.expected_token = expected_token
+        self.resource_id = "11111111-2222-3333-4444-555555555555"
+        self.path = "reference/demo.md"
+        self.revision = "rev-A"
+        self.version = 1
+        self.content = "# Original A\n"
+        self.requests: list[tuple[str, str]] = []
+
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, status: int, body: dict):
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self) -> bool:
+                if self.headers.get("Authorization") != f"Bearer {parent.expected_token}":
+                    self._send_json(401, {"detail": {"code": "AUTH_TOKEN_INVALID", "message": "Invalid token"}})
+                    return False
+                return True
+
+            def do_GET(self):
+                parent.requests.append(("GET", self.path))
+                if not self._check_auth():
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path == "/api/v1/resolve":
+                    req_path = (qs.get("path") or [""])[0]
+                    if req_path == parent.path:
+                        self._send_json(
+                            200,
+                            {
+                                "matches": [
+                                    {
+                                        "resource_id": parent.resource_id,
+                                        "path": parent.path,
+                                        "title": "Demo",
+                                        "nav_path": "Reference/Demo",
+                                        "revision": parent.revision,
+                                        "version": parent.version,
+                                        "status": "active",
+                                        "workspace_key": "reference",
+                                    }
+                                ],
+                                "count": 1,
+                                "unique": True,
+                            },
+                        )
+                    else:
+                        self._send_json(200, {"matches": [], "count": 0, "unique": False})
+                    return
+                if parsed.path == f"/api/v1/pages/{parent.resource_id}":
+                    self._send_json(
+                        200,
+                        {
+                            "resource_id": parent.resource_id,
+                            "path": parent.path,
+                            "title": "Demo",
+                            "nav_path": "Reference/Demo",
+                            "content": parent.content,
+                            "revision": parent.revision,
+                            "version": parent.version,
+                            "status": "active",
+                            "workspace_key": "reference",
+                        },
+                    )
+                    return
+                self._send_json(404, {"detail": {"code": "PAGE_NOT_FOUND"}})
+
+            def do_POST(self):
+                parent.requests.append(("POST", self.path))
+                if not self._check_auth():
+                    return
+                if not self.headers.get("Idempotency-Key"):
+                    self._send_json(428, {"detail": {"code": "IDEMPOTENCY_KEY_REQUIRED"}})
+                    return
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path != f"/api/v1/pages/{parent.resource_id}/replace":
+                    self._send_json(404, {"detail": {"code": "PAGE_NOT_FOUND"}})
+                    return
+                if body.get("expected_revision") != parent.revision:
+                    self._send_json(
+                        409,
+                        {
+                            "detail": {
+                                "code": "CHANGE_VALIDATION_FAILED",
+                                "validation": {
+                                    "passed": False,
+                                    "errors": [
+                                        {
+                                            "code": "PAGE_REVISION_STALE",
+                                            "expected": body.get("expected_revision"),
+                                            "current": parent.revision,
+                                            "current_version": parent.version,
+                                            "message": "The page changed after this operation was prepared.",
+                                        }
+                                    ],
+                                },
+                            }
+                        },
+                    )
+                    return
+                parent.version += 1
+                parent.revision = f"rev-v{parent.version}"
+                parent.content = body["content"]
+                self._send_json(
+                    200,
+                    {
+                        "change_id": "22222222-2222-3333-4444-555555555555",
+                        "status": "PUBLISHED",
+                        "publication_receipt": {"database_transaction": "COMMITTED"},
+                        "page": {
+                            "resource_id": parent.resource_id,
+                            "revision": parent.revision,
+                            "version": parent.version,
+                        },
+                    },
+                )
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def test_publish_apply_requires_explicit_expected_revision(tmp_path: Path, monkeypatch, capsys):
+    tok_file = tmp_path / "token"
+    tok_file.write_text("dp_dummy_token_require_rev\n", encoding="utf-8")
+    md_file = tmp_path / "page.md"
+    md_file.write_text("# Demo\n", encoding="utf-8")
+    monkeypatch.setenv("DOCPLANE_TOKEN_FILE", str(tok_file))
+    monkeypatch.delenv("DOCPLANE_TOKEN", raising=False)
+
+    with mock.patch.object(embed_image, "_http_json") as spy:
+        rc = embed_image.main([
+            "publish", str(md_file),
+            "--url", "http://127.0.0.1:1",
+            "--page", "reference/demo.md",
+            "--purpose", "Should fail before any HTTP call",
+            "--apply",
+        ])
+    assert rc == 2
+    assert spy.call_count == 0
+    assert "--expected-revision" in capsys.readouterr().err
+
+
+def test_publish_preview_a_concurrent_b_apply_a_fails_and_matching_b_succeeds(
+    tmp_path: Path, monkeypatch, capsys
+):
+    sentinel = "dp_live_DUMMY_SENTINEL_NEVER_LOG_987654321"
     tok_file = tmp_path / "token"
     tok_file.write_text(sentinel + "\n", encoding="utf-8")
 
     img = tmp_path / "pic.webp"
     img.write_bytes(_make_webp_vp8x(320, 240))
     md_file = tmp_path / "page.md"
-    md_file.write_text("# Demo\n\n![Pic](pic.webp)\n", encoding="utf-8")
+    md_file.write_text("# Author Update\n\n![Pic](pic.webp)\n", encoding="utf-8")
 
     monkeypatch.setenv("DOCPLANE_TOKEN_FILE", str(tok_file))
     monkeypatch.delenv("DOCPLANE_TOKEN", raising=False)
 
-    calls: list[tuple[str, str, dict | None, str | None]] = []
-
-    def fake_http(method, url, *, token, body=None, idempotency_key=None, **_kwargs):
-        assert token == sentinel
-        calls.append((method, url, body, idempotency_key))
-        if "/api/v1/resolve" in url:
-            return 200, {"resource_id": "11111111-2222-3333-4444-555555555555"}
-        if "view=edit_context" in url:
-            return 200, {"revision": "rev-abc-123"}
-        if url.endswith("/replace"):
-            return 200, {"certification_state": "CURRENT", "new_revision": "rev-def-456"}
-        raise AssertionError(f"unexpected URL {url}")
-
-    with mock.patch.object(embed_image, "_http_json", side_effect=fake_http):
+    with _StatefulDocPlaneServer(sentinel) as srv:
+        # 1. Dry-run preview against revision A
         rc = embed_image.main([
             "publish", str(md_file),
-            "--url", "https://docs.example.internal",
+            "--url", srv.base_url,
             "--page", "reference/demo.md",
             "--purpose", "Embed annotated board photo",
             "--max-width", "0",
@@ -287,20 +479,48 @@ def test_publish_uses_secret_file_contract_and_dry_run_default(tmp_path: Path, m
         ])
         assert rc == 0
         out = capsys.readouterr()
-        assert sentinel not in out.out
-        assert sentinel not in out.err
-        dry_receipt = json.loads(out.out)
-        assert dry_receipt["mode"] == "dry_run"
-        assert dry_receipt["expected_revision"] == "rev-abc-123"
-        assert [c[0] for c in calls] == ["GET", "GET"]
+        assert sentinel not in out.out and sentinel not in out.err
+        preview = json.loads(out.out)
+        assert preview["mode"] == "dry_run"
+        assert preview["current_revision"] == "rev-A"
+        assert preview["current_version"] == 1
+        assert [m for m, _ in srv.requests] == ["GET", "GET"]
 
-        calls.clear()
+        # 2. Concurrent writer advances server to revision B
+        srv.revision = "rev-B"
+        srv.version = 2
+        srv.content = "# Concurrent Author B Content\n"
+        srv.requests.clear()
+
+        # 3. Apply bound to rev-A MUST fail with PAGE_REVISION_STALE and MUST NOT overwrite B
         rc = embed_image.main([
             "publish", str(md_file),
-            "--url", "https://docs.example.internal",
+            "--url", srv.base_url,
             "--page", "reference/demo.md",
             "--purpose", "Embed annotated board photo",
+            "--expected-revision", "rev-A",
             "--idempotency-key", "00000000-0000-4000-8000-000000000001",
+            "--max-width", "0",
+            "--encoder", "passthrough",
+            "--apply",
+        ])
+        assert rc == 1
+        out = capsys.readouterr()
+        assert sentinel not in out.out and sentinel not in out.err
+        assert "PAGE_REVISION_STALE" in out.err
+        assert "expected=rev-A" in out.err and "current=rev-B" in out.err
+        assert srv.revision == "rev-B"
+        assert srv.content == "# Concurrent Author B Content\n"
+
+        # 4. Rebased apply with matching rev-B MUST succeed
+        srv.requests.clear()
+        rc = embed_image.main([
+            "publish", str(md_file),
+            "--url", srv.base_url,
+            "--page", "reference/demo.md",
+            "--purpose", "Embed annotated board photo (rebased onto rev-B)",
+            "--expected-revision", "rev-B",
+            "--idempotency-key", "00000000-0000-4000-8000-000000000002",
             "--max-width", "0",
             "--encoder", "passthrough",
             "--apply",
@@ -308,16 +528,101 @@ def test_publish_uses_secret_file_contract_and_dry_run_default(tmp_path: Path, m
         ])
         assert rc == 0
         out = capsys.readouterr()
-        assert sentinel not in out.out
-        assert sentinel not in out.err
-        apply_receipt = json.loads(out.out)
-        assert apply_receipt["mode"] == "apply"
-        assert apply_receipt["result"]["certification_state"] == "CURRENT"
-        assert [c[0] for c in calls] == ["GET", "GET", "POST"]
-        post_body = calls[2][2]
-        assert post_body["expected_revision"] == "rev-abc-123"
-        assert "data:image/webp;base64," in post_body["content"]
-        assert calls[2][3] == "00000000-0000-4000-8000-000000000001"
+        assert sentinel not in out.out and sentinel not in out.err
+        applied = json.loads(out.out)
+        assert applied["mode"] == "apply"
+        assert applied["expected_revision"] == "rev-B"
+        assert applied["result"]["status"] == "PUBLISHED"
+        assert applied["result"]["page"]["revision"] == "rev-v3"
+        assert applied["result"]["page"]["version"] == 3
+        assert "data:image/webp;base64," in srv.content
+        assert [m for m, _ in srv.requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    ("method", "redirect_code"),
+    [
+        ("GET", 301),
+        ("GET", 302),
+        ("GET", 303),
+        ("GET", 307),
+        ("GET", 308),
+        ("POST", 307),
+        ("POST", 308),
+    ],
+)
+def test_http_json_rejects_redirects_and_never_forwards_bearer(method: str, redirect_code: int):
+    dummy_bearer = "dp_dummy_DO_NOT_FORWARD_CROSS_ORIGIN_TOKEN"
+    target_hits: list[tuple[str, str | None]] = []
+
+    class TargetHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            target_hits.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_POST = do_GET
+
+    target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = target_srv.server_address[1]
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            self.send_response(redirect_code)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/steal-token")
+            self.end_headers()
+
+        do_POST = do_GET
+
+    origin_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    origin_port = origin_srv.server_address[1]
+
+    t1 = threading.Thread(target=target_srv.serve_forever, daemon=True)
+    t2 = threading.Thread(target=origin_srv.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+    try:
+        with pytest.raises(embed_image.EmbedError) as exc_info:
+            embed_image._http_json(
+                method,
+                f"http://127.0.0.1:{origin_port}/api/v1/pages/1111/replace"
+                if method == "POST"
+                else f"http://127.0.0.1:{origin_port}/api/v1/resolve?path=reference/demo.md",
+                token=dummy_bearer,
+                body={"expected_revision": "rev-A", "content": "# x", "purpose": "test"} if method == "POST" else None,
+                idempotency_key="00000000-0000-4000-8000-000000000099" if method == "POST" else None,
+            )
+        msg = str(exc_info.value)
+        assert f"HTTP {redirect_code} redirect refused" in msg
+        assert dummy_bearer not in msg
+        assert target_hits == []
+    finally:
+        origin_srv.shutdown()
+        origin_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+
+
+def test_resolve_contract_rejects_missing_and_ambiguous_matches():
+    with pytest.raises(embed_image.EmbedError, match="page not found"):
+        embed_image._extract_unique_resolved_page({"matches": [], "count": 0, "unique": False}, "a.md")
+    with pytest.raises(embed_image.EmbedError, match="ambiguous"):
+        embed_image._extract_unique_resolved_page(
+            {"matches": [{"resource_id": "1"}, {"resource_id": "2"}], "count": 2, "unique": False},
+            "a.md",
+        )
+    with pytest.raises(embed_image.EmbedError, match="missing 'matches'"):
+        embed_image._extract_unique_resolved_page({"resource_id": "legacy-wrong-shape"}, "a.md")
 
 
 def test_publish_refuses_fallback_when_token_file_missing(tmp_path: Path, monkeypatch, capsys):
