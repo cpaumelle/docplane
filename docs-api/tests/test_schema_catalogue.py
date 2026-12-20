@@ -137,6 +137,10 @@ def _wrapper_fixture(tmp_path: Path, *, docker_mode: str = "valid", hold: str = 
         (ROOT / "scripts" / "schema_catalogue_connection.py").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
+    (scripts / "schema_catalogue_endpoint.sh").write_text(
+        (ROOT / "scripts" / "schema_catalogue_endpoint.sh").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     generator.write_text(
         "import json, os, sys, time\n"
         "sys.path.insert(0, os.path.dirname(__file__))\n"
