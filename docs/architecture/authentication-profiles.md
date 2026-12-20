@@ -110,6 +110,31 @@ writes only what its scope names. docs-api enforces this; the client cannot wide
   authors and the event ledger carry its `principal_id`. `GET /api/v1/me` reports
   `authorization_mode` and `write_scope`.
 
+### Closed request bodies
+
+`POST /api/v1/bootstrap/principals` refuses unknown fields with `422` (`extra_forbidden`, naming the
+field) at the top level, inside `write_scope` and inside each `artifact_scopes` entry. A misspelt
+`write_scopes` or `content_guards` is an error, never silently dropped: dropping it would issue a
+broader principal than the operator asked for. `metadata` stays a free-form object. Bodies that use
+only the documented fields (`display_name`, `principal_kind`, `expires_at`, `metadata`,
+`artifact_scopes`, `write_scope`) are unaffected.
+
+### Rolling back the image
+
+Migration `023` is additive, so a rollback restores the previous image and leaves the schema. Code from
+before this feature does not know `SCOPED_CONTRIBUTOR`: it treats such a principal as a **full
+contributor**. Rehearsed on a disposable PostgreSQL, the same scoped credential that is refused
+`POST /api/v1/initiatives` with `403 PRINCIPAL_WRITE_SCOPE_DENIED` here creates an initiative
+(`201`) on the previous code. Therefore, before restoring a pre-023 image while any scoped
+contributor is active, suspend them, and restore them after rolling forward:
+
+1. Record and suspend: `UPDATE docplane.principals SET status = 'SUSPENDED' WHERE authorization_mode = 'SCOPED_CONTRIBUTOR' AND status = 'ACTIVE' RETURNING principal_id;` Keep the returned ids.
+2. Restore the previous image. The suspended credentials answer `403 AUTH_PRINCIPAL_INACTIVE` on both versions.
+3. After rolling forward, set exactly the recorded ids back to `ACTIVE`; the scope row is untouched and enforcement resumes.
+
+Do not delete the scope rows or drop the constraint: existing `SCOPED_CONTRIBUTOR` principals would
+then violate it. Revoking a token (not suspending the principal) is also safe but is not reversible.
+
 ### Content guard
 
 `content_guard: FINANCIAL_IDENTIFIERS` scans every write request from the principal before the

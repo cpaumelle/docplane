@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.model_models import GeneratedOwnershipPlan
 
 
@@ -22,6 +22,9 @@ def _safe_page_prefix(value: str | None) -> str | None:
 
 
 class PrincipalArtifactScope(BaseModel):
+    # Authorization input is closed: an unknown or misspelt field must be refused, never dropped.
+    model_config = ConfigDict(extra="forbid")
+
     artifact_key: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,126}$")
     operation: Literal["GENERATE", "OBSERVE"]
     source_entity_key: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_.-]{0,126}$")
@@ -45,6 +48,8 @@ class PrincipalArtifactScope(BaseModel):
 
 class PrincipalWriteScope(BaseModel):
     """Opt-in SCOPED_CONTRIBUTOR authorization: read everything, write only here."""
+    model_config = ConfigDict(extra="forbid")
+
     work_write: bool = False
     page_path_prefixes: list[str] = Field(default_factory=list, max_length=32)
     content_guard: Literal["FINANCIAL_IDENTIFIERS"] | None = None
@@ -66,6 +71,10 @@ class PrincipalWriteScope(BaseModel):
 
 
 class PrincipalCreate(BaseModel):
+    # A misspelt scope field (``write_scopes``) would otherwise be ignored and issue a FULL
+    # contributor. Reject unknown fields so a typo can never widen a principal.
+    model_config = ConfigDict(extra="forbid")
+
     display_name: str = Field(min_length=1, max_length=200)
     principal_kind: Literal["HUMAN", "AGENT", "AUTOMATION"] = "HUMAN"
     expires_at: datetime | None = None
