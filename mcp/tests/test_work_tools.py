@@ -43,6 +43,8 @@ def test_work_tools_register_with_domain_prefix():
         "work_promote",
         "work_dispositions",
         "work_link",
+        "work_brief",
+        "work_update",
     }
 
 
@@ -199,3 +201,68 @@ def test_work_capture_is_zero_decision_and_guards_kind():
     assert "error" in triage
     attach = mcp.tools["work_triage"]("id", "attach")
     assert "error" in attach
+
+
+def test_work_brief_reads_the_brief_route(monkeypatch):
+    calls = []
+    initiative_id = str(uuid.uuid4())
+
+    def fake_request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return 200, {"context_token": "a" * 64}
+
+    monkeypatch.setattr(work_tools, "_request", fake_request)
+    mcp = RecordingMCP()
+    work_tools.register(mcp)
+    assert mcp.tools["work_brief"](initiative_id) == {"context_token": "a" * 64}
+    assert calls == [("GET", f"/api/v1/initiatives/{initiative_id}/brief", {})]
+    assert mcp.tools["work_brief"]("not-a-uuid") == {"error": "initiative_id must be a UUID"}
+
+
+def _change():
+    return [{"item": {"item_id": "X-1", "title": "t", "state": "OPEN", "stance": "ACTIVE", "reason": "r",
+                      "next_action": "n", "references": [{"reference_type": "PR", "reference_id": "o/r#1"}]}}]
+
+
+def test_work_update_posts_to_updates_with_the_callers_key(monkeypatch):
+    calls = []
+    initiative_id, key = str(uuid.uuid4()), str(uuid.uuid4())
+
+    def fake_request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return 201, {"activity_id": "a", "changed_item_ids": ["X-1"]}
+
+    monkeypatch.setattr(work_tools, "_request", fake_request)
+    mcp = RecordingMCP()
+    work_tools.register(mcp)
+    result = mcp.tools["work_update"](initiative_id, "b" * 64, "s", "agent", _change(), key)
+    assert result == {"activity_id": "a", "changed_item_ids": ["X-1"]}
+    method, path, kwargs = calls[0]
+    assert (method, path) == ("POST", f"/api/v1/initiatives/{initiative_id}/updates")
+    assert kwargs["idempotency_key"] == key
+    assert kwargs["body"] == {"expected_context": "b" * 64, "summary": "s", "reported_producer": "agent",
+                              "changes": _change()}
+
+
+def test_work_update_validates_before_calling(monkeypatch):
+    monkeypatch.setattr(work_tools, "_request", lambda *a, **k: pytest.fail("API called"))
+    mcp = RecordingMCP()
+    work_tools.register(mcp)
+    good = str(uuid.uuid4())
+    assert "error" in mcp.tools["work_update"]("x", "b" * 64, "s", "p", _change(), good)
+    assert "error" in mcp.tools["work_update"](good, "b" * 64, "s", "p", _change(), "")
+    assert "error" in mcp.tools["work_update"](good, "b" * 64, "s", "p", [], str(uuid.uuid4()))
+
+
+def test_work_update_refusal_returns_codes_never_submitted_text(monkeypatch):
+    secret = "ZZ-SENTINEL-TEXT"
+    detail = {"code": "CONTENT_GUARD_REFUSED", "guard": "G", "rule": "decimal_amount", "field": "/summary",
+              "echo": secret}
+
+    monkeypatch.setattr(work_tools, "_request", lambda *a, **k: (422, {"detail": detail}))
+    mcp = RecordingMCP()
+    work_tools.register(mcp)
+    result = mcp.tools["work_update"](str(uuid.uuid4()), "b" * 64, secret, "p", _change(), str(uuid.uuid4()))
+    assert result == {"error": "DocPlane work update refused", "status_code": 422, "code": "CONTENT_GUARD_REFUSED",
+                      "rule": "decimal_amount", "guard": "G", "field": "/summary"}
+    assert secret not in repr(result)

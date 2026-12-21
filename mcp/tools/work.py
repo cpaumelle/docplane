@@ -6,11 +6,12 @@ second act.
 """
 from __future__ import annotations
 
+from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
 
-from common import DOCPLANE_API_URL, DOCPLANE_TOKEN, MCP_SERVER_NAME
+from common import DOCPLANE_API_URL, DOCPLANE_TOKEN, HTTP_VERIFY, MCP_SERVER_NAME
 
 
 def _key(prefix: str) -> str:
@@ -24,7 +25,8 @@ def _request(method: str, path: str, *, body: dict | None = None, idempotency_ke
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     try:
-        response = httpx.request(method, f"{DOCPLANE_API_URL}{path}", headers=headers, json=body, timeout=60)
+        response = httpx.request(method, f"{DOCPLANE_API_URL}{path}", headers=headers, json=body, timeout=60,
+                                    verify=HTTP_VERIFY)
         try:
             payload = response.json()
         except Exception:
@@ -36,6 +38,25 @@ def _request(method: str, path: str, *, body: dict | None = None, idempotency_ke
 
 def _error(code: int, body) -> dict:
     return {"error": f"DocPlane API returned {code}", "detail": body}
+
+
+def _canonical_uuid(value: str) -> str | None:
+    try:
+        parsed = str(UUID(value.strip()))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return parsed if parsed == value.strip().lower() else None
+
+
+def _refusal(message: str, code: int, body) -> dict:
+    """Return the API's status and error code only: a refusal never echoes submitted text."""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    refusal = {"error": message, "status_code": code}
+    if isinstance(detail, dict):
+        for field in ("code", "remedy", "item_id", "validation_codes", "rule", "guard", "field"):
+            if field in detail:
+                refusal[field] = detail[field]
+    return refusal
 
 
 def register(mcp) -> None:
@@ -155,6 +176,54 @@ def register(mcp) -> None:
         if not expected.issubset(body) or body.get("initiative_id") != parsed_initiative:
             return {"error": "DocPlane activity append returned an invalid receipt"}
         return {key: body[key] for key in sorted(expected)}
+
+    @mcp.tool()
+    def work_brief(initiative_id: str) -> dict:
+        """Read an initiative's work brief: objective, named items (next actions,
+        holds, recorded done), recent evidence, and the context_token that
+        work_update needs. Read it before reporting progress."""
+        parsed = _canonical_uuid(initiative_id)
+        if parsed is None:
+            return {"error": "initiative_id must be a UUID"}
+        code, body = _request("GET", f"/api/v1/initiatives/{parsed}/brief")
+        return body if code == 200 else _refusal("DocPlane brief read refused", code, body)
+
+    @mcp.tool()
+    def work_update(
+        initiative_id: str,
+        expected_context: str,
+        summary: str,
+        reported_producer: str,
+        changes: list[dict[str, Any]],
+        idempotency_key: str,
+    ) -> dict:
+        """Record named work-item changes against the brief you just read.
+
+        expected_context is the brief's context_token. Each change is
+        {"item": {item_id, title, state, stance, reason, references,
+        next_action?, owner?}, "decision"?: {reason, references}}. state is
+        OPEN, DONE_IN_RECORD, UNCLEAR, SUPERSEDED or WITHDRAWN; stance is
+        ACTIVE, HELD, DEFERRED or UNKNOWN; open active items need next_action;
+        references are [{reference_type, reference_id}] with reference_type
+        ACTIVITY, CAPTURE, PR, COMMIT, ARTIFACT, PAGE or CONDITION. Items you
+        omit are kept. Changing a held, deferred or completed item needs a
+        decision citing an ACTIVITY, CAPTURE or PAGE. Supply a UUID
+        idempotency_key and reuse it only to retry the same update after a
+        lost response; on WORK_CONTEXT_STALE read the brief again and use a
+        new key. This records work; it grants no authority to act.
+        """
+        parsed = _canonical_uuid(initiative_id)
+        key = _canonical_uuid(idempotency_key)
+        if parsed is None or key is None:
+            return {"error": "initiative_id and idempotency_key must be UUIDs"}
+        if not isinstance(changes, list) or not changes:
+            return {"error": "changes must be a non-empty list"}
+        payload = {"expected_context": expected_context.strip(), "summary": summary,
+                   "reported_producer": reported_producer, "changes": changes}
+        code, body = _request("POST", f"/api/v1/initiatives/{parsed}/updates", body=payload, idempotency_key=key)
+        if code != 201 or not isinstance(body, dict):
+            return _refusal("DocPlane work update refused", code, body)
+        return body
 
     @mcp.tool()
     def work_transition(
