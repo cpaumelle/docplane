@@ -25,8 +25,11 @@ class ConfigError(RuntimeError):
 
 
 def read_token_file(path: str) -> str:
+    # O_NONBLOCK: opening a FIFO that has no writer must fail fast rather than block before the
+    # S_ISREG check below can refuse it. It does not change how a regular file is read.
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags)
     except OSError as exc:
         raise ConfigError(f"DOCPLANE_TOKEN_FILE cannot be opened ({exc.strerror}); it must be a regular file, not a symlink") from None
     try:

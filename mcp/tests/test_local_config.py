@@ -83,3 +83,64 @@ def test_ca_file(tmp_path):
     pem = Path(ssl.get_default_verify_paths().cafile or "")
     if pem.is_file():
         assert isinstance(common.tls_verify({"DOCPLANE_CA_FILE": str(pem)}), ssl.SSLContext)
+
+
+# --- non-regular token paths -------------------------------------------------------------------
+# A read-only open() of a FIFO with no writer blocks in the kernel until a writer appears, so the
+# FIFO case runs in a child process under a hard timeout: if the bug ever returns, this test fails
+# in seconds instead of hanging CI.
+
+_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import common\n"
+    "try:\n"
+    "    common.read_token_file(sys.argv[2])\n"
+    "except common.ConfigError as exc:\n"
+    "    print('REFUSED', exc); sys.exit(0)\n"
+    "print('ACCEPTED'); sys.exit(3)\n"
+)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_fifo_without_a_writer_is_refused_promptly(tmp_path):
+    import subprocess
+
+    fifo = tmp_path / "token.fifo"
+    os.mkfifo(fifo, 0o600)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _CHILD, str(Path(common.__file__).resolve().parent), str(fifo)],
+            capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:  # pragma: no cover - only on regression
+        pytest.fail("read_token_file blocked on a FIFO with no writer")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.startswith("REFUSED") and "regular file" in done.stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_fifo_with_a_writer_is_refused_and_its_data_not_read(tmp_path):
+    fifo = tmp_path / "token.fifo"
+    os.mkfifo(fifo, 0o600)
+    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # keeps a writer attached without blocking
+    try:
+        os.write(writer, b"dp_ShouldNeverBeRead\n")
+        with pytest.raises(common.ConfigError, match="regular file"):
+            common.read_token_file(str(fifo))
+        assert os.read(writer, 64) == b"dp_ShouldNeverBeRead\n"  # still unread
+    finally:
+        os.close(writer)
+
+
+def test_directory_is_refused(tmp_path):
+    with pytest.raises(common.ConfigError, match="regular file"):
+        common.read_token_file(str(tmp_path))
+
+
+def test_character_device_is_refused():
+    with pytest.raises(common.ConfigError, match="regular file"):
+        common.read_token_file("/dev/null")
+
+
+def test_missing_token_file_is_refused_without_echoing_a_token(tmp_path):
+    with pytest.raises(common.ConfigError, match="cannot be opened"):
+        common.read_token_file(str(tmp_path / "absent"))
