@@ -31,7 +31,10 @@ initiative never changes DocPlane page cardinality.
   with the entry's UUID (redacted bodies, paged with `activity_offset`), the
   REST `GET /api/v1/initiatives/{id}?activity_bodies=redacted`, or the
   dashboard.
-- **Previews** reduce recorded links to their text and drop code fences.
+- **Previews** reduce recorded links to their text and drop code fences. They are cut to 280 characters
+  (never inside a redaction marker) and then rendered as safe plain text: braces, `<`, `>` and the word
+  "redacted" become HTML entities, so no recorded text can unbalance the page for the canonical redaction
+  transform. The stored activity is never altered.
   Stored activity bodies are never rewritten; they keep whatever paths they
   cited when written. Links in objective, blocker and soak text that point at
   a retired `initiatives/<key>.md` page render as the entry anchor.

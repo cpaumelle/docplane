@@ -1032,3 +1032,184 @@ def test_reader_download_filename_is_prefixed_with_page_version():
     assert "strip.dataset.pageVersion" in template
     assert "'v' + pageVersion + '_'" in template
     assert "+ basename + '.md'" in template
+
+
+# --------------------------------------------------------------------------
+# Activity previews must survive the canonical redaction boundary for ANY stored text.
+#
+# Reported failure (2026-12-21 17:38Z): a legitimate activity whose 280-character preview cut a
+# brace pair in half made the whole catalogue unpublishable, because the canonical redaction
+# transform refuses a document with unbalanced braces. The stored activity is untouched; only
+# the derived preview must be made safe.
+# --------------------------------------------------------------------------
+import html  # noqa: E402
+import random  # noqa: E402
+
+from migration.redaction import braces_balanced, find_malformed_markers  # noqa: E402
+
+_LIMIT = work_catalogue._ACTIVITY_PREVIEW_CHARS
+_MARKER = "<REDACTED:TOKEN:work-activity>"
+# Sanitised stand-in for the Kerlink activity: prose followed by a nested JSON object that straddles the cut.
+_KERLINK_LIKE = ("Gateway report accepted. " + "status ok; " * 22
+                 + '{"gateway":{"id":"kl-example","uplink":{"rssi":-97}},"state":"ok"}')
+
+
+def _activity_state(body):
+    initiative = _initiative(work_state="ACTIVE")
+    activities = [{"activity_type": "NOTE", "body": body, "created_at": "2026-12-21T17:00:00Z"}]
+    return _state([initiative], details={initiative["initiative_id"]: {"activities": activities, "links": []}})
+
+
+def _previews(body):
+    state = _activity_state(body)
+    return [row["activities"][0]["preview"] for row in work_catalogue._projection(state)["initiatives"]][0], state
+
+
+def _assert_catalogue_publishable(body):
+    """The generator's own render boundary, then the same invariants the server re-checks."""
+    state = _activity_state(body)
+    fp = work_catalogue.fingerprint(state)
+    page = next(p for p in work_catalogue.render_pages(state, fp) if p["path"] == "work/index.md")
+    assert braces_balanced(page["content"])
+    assert find_malformed_markers(page["content"]) == []
+    return page["content"], state
+
+
+def test_reported_failure_the_cut_is_inside_a_brace_pair_and_previously_broke_the_catalogue():
+    assert not braces_balanced(_KERLINK_LIKE[:_LIMIT])  # the precondition that reproduces the incident
+    content, _state_ = _assert_catalogue_publishable(_KERLINK_LIKE)
+    assert "Gateway report accepted." in content and "…" in content
+
+
+@pytest.mark.parametrize("offset", range(-6, 7))
+def test_truncation_boundary_with_a_brace_pair_straddling_the_limit(offset):
+    body = "a" * (_LIMIT + offset) + "{x}"
+    preview, _ = _previews(body)
+    _assert_catalogue_publishable(body)
+    assert "{" not in preview and "}" not in preview
+
+
+@pytest.mark.parametrize("length,truncated", [(_LIMIT - 1, False), (_LIMIT, False), (_LIMIT + 1, True), (_LIMIT + 50, True)])
+def test_preview_length_convention_is_unchanged_at_the_limit(length, truncated):
+    preview, _ = _previews("a" * length)
+    assert preview.endswith("…") is truncated
+    assert preview == ("a" * _LIMIT + "…" if truncated else "a" * length)
+
+
+@pytest.mark.parametrize("name,body", [
+    ("lone_open_brace", "payload { never closed"),
+    ("lone_close_brace", "stray } close"),
+    ("nested_json", '{"a":{"b":{"c":[1,2,{"d":3}]}}}'),
+    ("double_braces", "template {{ value }} and {% tag %}"),
+    ("inline_code", "run `grep 'metric{' file` then `unclosed"),
+    ("markdown_link", "see [the page](https://example.invalid/a_b) and [broken](no-close"),
+    ("brackets", "[[nested]] [x] ]stray[ ![img](u)"),
+    ("emphasis", "*bold* _it_ **un*closed __x"),
+    ("fence", "before\n```sh\necho hi\n```\nafter ~~~ tilde"),
+    ("multiline", "line one\n\n\tline two\r\nline three"),
+    ("html", "<script>alert(1)</script> <div> unclosed <a href=\"x"),
+    ("redacted_word", "the value was REDACTED > threshold and redacted } here"),
+    ("malformed_marker", "legacy {<REDACTED:TOKEN:legacy>}} residue"),
+    ("truncated_marker", "<REDACTED:TOKEN:work-act"),
+    ("whole_marker", f"kept {_MARKER} intact"),
+    ("empty", ""),
+    ("none_like", "None"),
+    ("unicode", "caf\u00e9 \u2192 \u65e5\u672c\u8a9e \U0001f600 " * 30),
+])
+def test_every_class_of_preview_text_renders_a_publishable_catalogue(name, body):
+    _assert_catalogue_publishable(body)
+    _assert_catalogue_publishable(body * 12)  # same text again, now long enough to be cut somewhere inside it
+
+
+def test_a_well_formed_redaction_marker_is_never_cut_in_half():
+    for pad in range(_LIMIT - len(_MARKER) - 3, _LIMIT + 3):
+        body = "a" * pad + _MARKER + " tail"
+        preview, _ = _previews(body)
+        _assert_catalogue_publishable(body)
+        # either the whole marker is present or none of it is
+        assert preview.count("<REDACTED") == preview.count(_MARKER)
+
+
+def test_the_preview_is_one_line_of_readable_plain_text():
+    preview, _ = _previews("alpha {beta}\n\n```x```  gamma <delta> [e](f)")
+    assert "\n" not in preview
+    assert html.unescape(preview) == "alpha {beta} x gamma <delta> e"
+
+
+def test_previews_hold_to_the_length_convention_after_unescaping():
+    preview, _ = _previews("{" * 1000)
+    assert len(html.unescape(preview)) <= _LIMIT + 1  # the characters plus the ellipsis
+
+
+def test_the_stored_activity_is_never_altered_by_rendering():
+    body = _KERLINK_LIKE
+    _, state = _previews(body)
+    work_catalogue.render_pages(state, work_catalogue.fingerprint(state))
+    stored = next(iter(state["details"].values()))["activities"][0]["body"]
+    assert stored == body
+
+
+def test_arbitrary_text_from_a_hazard_alphabet_never_breaks_the_catalogue():
+    rng = random.Random(20261222)
+    alphabet = ["{", "}", "{{", "}}", "`", "```", "[", "]", "](", "*", "_", "<", ">", "\n", " ", "x" * 40,
+                "REDACTED", "redacted:", _MARKER, "<REDACTED:", "{<REDACTED:TOKEN:z>}}", "&", "&#123;", "|", "#", "\\"]
+    for _ in range(400):
+        body = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 80)))
+        _assert_catalogue_publishable(body)
+
+
+def test_publication_recovers_after_a_failed_attempt_with_replay_safe_keys(monkeypatch):
+    """A first run that fails at validation leaves a change behind; the corrected generator's rerun on the
+    same work state uses identical, version-scoped idempotency keys, so the server can replay safely."""
+    state = _activity_state(_KERLINK_LIKE)
+    runs = []
+
+    def run(fail_validate):
+        calls = []
+
+        class Client:
+            def __init__(self, *args):
+                pass
+
+            def call(self, method, path, body=None, key=None):
+                calls.append((method, path, key))
+                if method == "GET" and path.startswith("/api/v1/pages?path="):
+                    requested = path.removeprefix("/api/v1/pages?path=").removesuffix("&status=all")
+                    return {"pages": [{"resource_id": f"resource-{requested}", "path": requested,
+                                       "revision": "revision-1", "status": "active"}]}
+                if method == "POST" and path == "/api/v1/changes":
+                    return {"change_id": "change-1"}
+                if fail_validate and path.endswith("/validate"):
+                    raise RuntimeError("publication validation refused the change")
+                if method == "POST" and path.endswith("/publish"):
+                    return {"publication_receipt": {"deployment": {"status": "COMPLETED"}}}
+                return {}
+
+        import schema_catalogue as sc
+        monkeypatch.setattr(work_catalogue, "Client", Client)
+        monkeypatch.setattr(work_catalogue, "fetch_state", lambda client: state)
+        monkeypatch.setattr(work_catalogue, "ensure_source_entity", lambda *_: "source-entity")
+        monkeypatch.setattr(sc, "current_artifact", lambda *a: {
+            "artifact_id": "artifact", "generator_version": work_catalogue.GENERATOR_VERSION,
+            "projection_contract_version": work_catalogue.PROJECTION_CONTRACT_VERSION,
+            "source_entity_id": "source-entity", "redaction_policy": "canonical",
+            "target_page_paths": ["work/index.md"], "version": 3})
+        monkeypatch.setattr(sc, "last_generation_fingerprint", lambda *a: "previous-fingerprint")
+        monkeypatch.setattr(sc, "reconcile_catalogues", lambda *_a, **_k: [])
+        monkeypatch.setenv("DOCPLANE_API", "https://docplane.invalid")
+        monkeypatch.setenv("DOCPLANE_WORK_CATALOGUE_TOKEN", "not-printed")
+        if fail_validate:
+            with pytest.raises(RuntimeError):
+                work_catalogue.main([])
+        else:
+            assert work_catalogue.main([]) == 0
+        runs.append([c for c in calls if c[0] == "POST" and c[2]])
+
+    run(fail_validate=True)
+    run(fail_validate=False)
+    first = {(p, k) for _m, p, k in runs[0]}
+    second = {(p, k) for _m, p, k in runs[1]}
+    assert first <= second  # the retry replays every earlier request under the same key
+    assert any(p.endswith("/publish") for p, _k in second)
+    assert all(k.startswith(f"work-catalogue:{work_catalogue.GENERATOR_VERSION}:") for _p, k in second if k.startswith("work-catalogue"))
+    assert work_catalogue.GENERATOR_VERSION != "2.1.0"  # a corrected generator never replays an older attempt

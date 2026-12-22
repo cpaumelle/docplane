@@ -60,12 +60,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 # such as DOCPLANE_API continue to come straight from the environment.
 from secret_source import read_secret  # noqa: E402
 
-from migration.redaction import redact  # noqa: E402
+from migration.redaction import REDACTION_MARKER_RE, redact  # noqa: E402
 from schema_catalogue import Client  # noqa: E402  (shared API client)
 import schema_catalogue as sc  # noqa: E402
 
 GENERATOR_NAME = "work-catalogue"
-GENERATOR_VERSION = "2.1.0"
+GENERATOR_VERSION = "2.1.1"
 # 2: one catalogue page (work/index.md) with an anchored entry per open
 # initiative and a bounded recent-activity tail, replacing page-per-initiative
 # and per-queue pages. Full history is read from WORK (docplane_work_get).
@@ -127,18 +127,48 @@ _OLD_INITIATIVE_LINK = re.compile(
 )
 
 
-def _preview(body: Any) -> str:
-    """One line of plain text: links reduced to their text, fences dropped.
+# Characters that would otherwise let preview text change the document around it, written as the HTML
+# entities that render identically. Braces: the canonical redaction transform refuses a document whose
+# braces do not balance, and a cut can leave any brace pair half open. "<": raw HTML or an autolink in
+# a recorded body must not open a tag in the page. ">" completes the pair, and it also matters next to a
+# kept marker: the transform reads a marker followed by ">" or "}" as a malformed one.
+_PREVIEW_ENTITIES = str.maketrans({"{": "&#123;", "}": "&#125;", "<": "&lt;", ">": "&gt;"})
+# The redaction transform rejects any "redacted"-shaped token it cannot parse as a well-formed marker, in
+# any letter case, so recorded prose that merely uses the word can fail the whole page. One letter becomes
+# an entity (r&#101;dacted); a well-formed marker already in the text is kept verbatim and never cut.
+_REDACTED_WORD = re.compile(r"(r)(e)(dacted)", re.IGNORECASE)
 
-    A preview must not carry recorded links forward: historical bodies cite
-    page paths (including the retired per-initiative pages) that are preserved
-    in WORK as written, not re-published as live links here.
+
+def _plain_preview_text(text: str) -> str:
+    text = _REDACTED_WORD.sub(lambda m: f"{m.group(1)}&#{ord(m.group(2))};{m.group(3)}", text)
+    return text.translate(_PREVIEW_ENTITIES)
+
+
+def _preview(body: Any) -> str:
+    """One line of safe plain text derived from a recorded activity body.
+
+    Links are reduced to their text and fences dropped: a preview must not carry recorded links forward
+    (historical bodies cite page paths, including retired per-initiative pages, that stay in WORK as
+    written, not as live links here). The text is then cut to _ACTIVITY_PREVIEW_CHARS characters, never
+    inside a well-formed redaction marker, and only afterwards neutralised, so entities are never cut and
+    the length convention counts the characters a reader sees. The stored body is never altered.
     """
     text = _FENCE.sub(" ", _MD_LINK.sub(r"\1", str(body or "")))
     text = " ".join(text.split())
-    if len(text) > _ACTIVITY_PREVIEW_CHARS:
-        text = text[:_ACTIVITY_PREVIEW_CHARS].rstrip() + "…"
-    return text
+    cut = len(text) > _ACTIVITY_PREVIEW_CHARS
+    end = _ACTIVITY_PREVIEW_CHARS
+    if cut:
+        for marker in REDACTION_MARKER_RE.finditer(text):
+            if marker.start() < end < marker.end():
+                end = marker.start()
+                break
+        text = text[:end].rstrip()
+    out, position = [], 0
+    for marker in REDACTION_MARKER_RE.finditer(text):
+        out += [_plain_preview_text(text[position:marker.start()]), marker.group(0)]
+        position = marker.end()
+    out.append(_plain_preview_text(text[position:]))
+    return "".join(out) + ("…" if cut else "")
 
 
 def _prose(text: Any) -> str:
