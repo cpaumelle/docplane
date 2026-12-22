@@ -1032,3 +1032,491 @@ def test_reader_download_filename_is_prefixed_with_page_version():
     assert "strip.dataset.pageVersion" in template
     assert "'v' + pageVersion + '_'" in template
     assert "+ basename + '.md'" in template
+
+
+# --------------------------------------------------------------------------
+# Activity previews must survive the canonical redaction boundary for ANY stored text.
+#
+# Reported failure (2026-12-21 17:38Z): a legitimate activity whose 280-character preview cut a
+# brace pair in half made the whole catalogue unpublishable, because the canonical redaction
+# transform refuses a document with unbalanced braces. The stored activity is untouched; only
+# the derived preview must be made safe.
+# --------------------------------------------------------------------------
+import html  # noqa: E402
+import random  # noqa: E402
+
+from migration.redaction import braces_balanced, find_malformed_markers  # noqa: E402
+
+_LIMIT = work_catalogue._ACTIVITY_PREVIEW_CHARS
+_MARKER = "<REDACTED:TOKEN:work-activity>"
+# Sanitised stand-in for the Kerlink activity: prose followed by a nested JSON object that straddles the cut.
+_KERLINK_LIKE = ("Gateway report accepted. " + "status ok; " * 22
+                 + '{"gateway":{"id":"kl-example","uplink":{"rssi":-97}},"state":"ok"}')
+
+
+def _activity_state(body):
+    initiative = _initiative(work_state="ACTIVE")
+    activities = [{"activity_type": "NOTE", "body": body, "created_at": "2026-12-21T17:00:00Z"}]
+    return _state([initiative], details={initiative["initiative_id"]: {"activities": activities, "links": []}})
+
+
+def _previews(body):
+    state = _activity_state(body)
+    return [row["activities"][0]["preview"] for row in work_catalogue._projection(state)["initiatives"]][0], state
+
+
+def _assert_catalogue_publishable(body):
+    """The generator's own render boundary, then the same invariants the server re-checks."""
+    state = _activity_state(body)
+    fp = work_catalogue.fingerprint(state)
+    page = next(p for p in work_catalogue.render_pages(state, fp) if p["path"] == "work/index.md")
+    assert braces_balanced(page["content"])
+    assert find_malformed_markers(page["content"]) == []
+    return page["content"], state
+
+
+def test_reported_failure_the_cut_is_inside_a_brace_pair_and_previously_broke_the_catalogue():
+    assert not braces_balanced(_KERLINK_LIKE[:_LIMIT])  # the precondition that reproduces the incident
+    content, _state_ = _assert_catalogue_publishable(_KERLINK_LIKE)
+    assert "Gateway report accepted." in content and "…" in content
+
+
+@pytest.mark.parametrize("offset", range(-6, 7))
+def test_truncation_boundary_with_a_brace_pair_straddling_the_limit(offset):
+    body = "z" * (_LIMIT + offset) + "{x}"
+    preview, _ = _previews(body)
+    _assert_catalogue_publishable(body)
+    assert "{" not in preview and "}" not in preview
+
+
+@pytest.mark.parametrize("length,truncated", [(_LIMIT - 1, False), (_LIMIT, False), (_LIMIT + 1, True), (_LIMIT + 50, True)])
+def test_preview_length_convention_is_unchanged_at_the_limit(length, truncated):
+    preview, _ = _previews("z" * length)
+    assert preview.endswith("…") is truncated
+    assert preview == ("z" * _LIMIT + "…" if truncated else "z" * length)
+
+
+@pytest.mark.parametrize("name,body", [
+    ("lone_open_brace", "payload { never closed"),
+    ("lone_close_brace", "stray } close"),
+    ("nested_json", '{"a":{"b":{"c":[1,2,{"d":3}]}}}'),
+    ("double_braces", "template {{ value }} and {% tag %}"),
+    ("inline_code", "run `grep 'metric{' file` then `unclosed"),
+    ("markdown_link", "see [the page](https://example.invalid/a_b) and [broken](no-close"),
+    ("brackets", "[[nested]] [x] ]stray[ ![img](u)"),
+    ("emphasis", "*bold* _it_ **un*closed __x"),
+    ("fence", "before\n```sh\necho hi\n```\nafter ~~~ tilde"),
+    ("multiline", "line one\n\n\tline two\r\nline three"),
+    ("html", "<script>alert(1)</script> <div> unclosed <a href=\"x"),
+    ("redacted_word", "the value was REDACTED > threshold and redacted } here"),
+    ("malformed_marker", "legacy {<REDACTED:TOKEN:legacy>}} residue"),
+    ("truncated_marker", "<REDACTED:TOKEN:work-act"),
+    ("whole_marker", f"kept {_MARKER} intact"),
+    ("empty", ""),
+    ("none_like", "None"),
+    ("unicode", "caf\u00e9 \u2192 \u65e5\u672c\u8a9e \U0001f600 " * 30),
+])
+def test_every_class_of_preview_text_renders_a_publishable_catalogue(name, body):
+    _assert_catalogue_publishable(body)
+    _assert_catalogue_publishable(body * 12)  # same text again, now long enough to be cut somewhere inside it
+
+
+def test_a_well_formed_redaction_marker_is_never_cut_in_half():
+    for pad in range(_LIMIT - len(_MARKER) - 3, _LIMIT + 3):
+        body = "z" * pad + _MARKER + " tail"
+        preview, _ = _previews(body)
+        _assert_catalogue_publishable(body)
+        # either the whole marker is present or none of it is
+        assert preview.count("<REDACTED") == preview.count(_MARKER)
+
+
+def test_the_preview_is_one_line_of_readable_plain_text():
+    preview, _ = _previews("alpha {beta}\n\n```x```  gamma <delta> [e](f)")
+    assert "\n" not in preview
+    assert html.unescape(preview) == "alpha {beta} x gamma <delta> e"
+
+
+def test_previews_hold_to_the_length_convention_after_unescaping():
+    preview, _ = _previews("{" * 1000)
+    assert len(html.unescape(preview)) <= _LIMIT + 1  # the characters plus the ellipsis
+
+
+def test_the_stored_activity_is_never_altered_by_rendering():
+    body = _KERLINK_LIKE
+    _, state = _previews(body)
+    work_catalogue.render_pages(state, work_catalogue.fingerprint(state))
+    stored = next(iter(state["details"].values()))["activities"][0]["body"]
+    assert stored == body
+
+
+def test_arbitrary_text_from_a_hazard_alphabet_never_breaks_the_catalogue():
+    rng = random.Random(20261222)
+    alphabet = ["{", "}", "{{", "}}", "`", "```", "[", "]", "](", "*", "_", "<", ">", "\n", " ", "x" * 40,
+                "REDACTED", "redacted:", _MARKER, "<REDACTED:", "{<REDACTED:TOKEN:z>}}", "&", "&#123;", "|", "#", "\\"]
+    for _ in range(400):
+        body = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 80)))
+        _assert_catalogue_publishable(body)
+
+
+def test_publication_recovers_after_a_failed_attempt_with_replay_safe_keys(monkeypatch):
+    """A first run that fails at validation leaves a change behind; the corrected generator's rerun on the
+    same work state uses identical, version-scoped idempotency keys, so the server can replay safely."""
+    state = _activity_state(_KERLINK_LIKE)
+    runs = []
+
+    def run(fail_validate):
+        calls = []
+
+        class Client:
+            def __init__(self, *args):
+                pass
+
+            def call(self, method, path, body=None, key=None):
+                calls.append((method, path, key))
+                if method == "GET" and path.startswith("/api/v1/pages?path="):
+                    requested = path.removeprefix("/api/v1/pages?path=").removesuffix("&status=all")
+                    return {"pages": [{"resource_id": f"resource-{requested}", "path": requested,
+                                       "revision": "revision-1", "status": "active"}]}
+                if method == "POST" and path == "/api/v1/changes":
+                    return {"change_id": "change-1"}
+                if fail_validate and path.endswith("/validate"):
+                    raise RuntimeError("publication validation refused the change")
+                if method == "POST" and path.endswith("/publish"):
+                    return {"publication_receipt": {"deployment": {"status": "COMPLETED"}}}
+                return {}
+
+        import schema_catalogue as sc
+        monkeypatch.setattr(work_catalogue, "Client", Client)
+        monkeypatch.setattr(work_catalogue, "fetch_state", lambda client: state)
+        monkeypatch.setattr(work_catalogue, "ensure_source_entity", lambda *_: "source-entity")
+        monkeypatch.setattr(sc, "current_artifact", lambda *a: {
+            "artifact_id": "artifact", "generator_version": work_catalogue.GENERATOR_VERSION,
+            "projection_contract_version": work_catalogue.PROJECTION_CONTRACT_VERSION,
+            "source_entity_id": "source-entity", "redaction_policy": "canonical",
+            "target_page_paths": ["work/index.md"], "version": 3})
+        monkeypatch.setattr(sc, "last_generation_fingerprint", lambda *a: "previous-fingerprint")
+        monkeypatch.setattr(sc, "reconcile_catalogues", lambda *_a, **_k: [])
+        monkeypatch.setenv("DOCPLANE_API", "https://docplane.invalid")
+        monkeypatch.setenv("DOCPLANE_WORK_CATALOGUE_TOKEN", "not-printed")
+        if fail_validate:
+            with pytest.raises(RuntimeError):
+                work_catalogue.main([])
+        else:
+            assert work_catalogue.main([]) == 0
+        runs.append([c for c in calls if c[0] == "POST" and c[2]])
+
+    run(fail_validate=True)
+    run(fail_validate=False)
+    first = {(p, k) for _m, p, k in runs[0]}
+    second = {(p, k) for _m, p, k in runs[1]}
+    assert first <= second  # the retry replays every earlier request under the same key
+    assert any(p.endswith("/publish") for p, _k in second)
+    assert all(k.startswith(f"work-catalogue:{work_catalogue.GENERATOR_VERSION}:") for _p, k in second if k.startswith("work-catalogue"))
+    assert work_catalogue.GENERATOR_VERSION != "2.1.0"  # a corrected generator never replays an older attempt
+
+
+# --------------------------------------------------------------------------
+# R1: presentation transforms must never weaken secret detection.
+# All values are SYNTHETIC shapes built from filler; none is a credential.
+# --------------------------------------------------------------------------
+import copy  # noqa: E402
+
+from migration.redaction import DEFAULT_RULES, _mask_protected, _unmask_protected  # noqa: E402
+
+_SYNTHETIC = {
+    "ACCESS_KEY": "AKIA" + "Q" * 16,
+    "TOKEN": "ghp_" + "w" * 36,
+    "BEARER": "Bearer " + "Z" * 24,
+    "HEX_SECRET": "0123456789abcdef" * 3,
+    # The same detector shapes, built so the secret CONTAINS the word the preview encoder rewrites.
+    "TOKEN_WITH_WORD": "ghp_" + ("redacted" * 5)[:36],
+    "BEARER_WITH_WORD": "Bearer " + ("Redacted" * 4)[:24],
+}
+
+
+def test_every_default_detector_is_exercised_by_a_synthetic_secret():
+    shapes = {name: value for name, value in _SYNTHETIC.items() if not name.endswith("_WITH_WORD")}
+    for rule in DEFAULT_RULES:
+        assert rule.marker_class in shapes, f"no synthetic secret for detector {rule.marker_class}"
+        assert rule.pattern.search(shapes[rule.marker_class]), rule.marker_class
+    for name in ("TOKEN_WITH_WORD", "BEARER_WITH_WORD"):
+        assert any(rule.pattern.search(_SYNTHETIC[name]) for rule in DEFAULT_RULES), name
+
+
+def _recoverable(text):
+    """What a reader (or a script) can recover from rendered text."""
+    return html.unescape(text)
+
+
+def _assert_no_secret_material(text, secret):
+    visible = _recoverable(text)
+    assert secret not in visible
+    # no usable fragment either: neither end of the secret may survive next to its neighbours
+    core = secret.split(" ")[-1]
+    assert core[:12] not in visible and core[-12:] not in visible
+
+
+_SURROUNDS = [("", ""), ("{", "}"), ("{{", "}}"), ("<", ">"), ("`", "`"), ("[", "](x)"), ("(", ")"), ("redacted ", " REDACTED >"),
+              ("\n", "\n"), ("{<", ">}")]
+
+
+@pytest.mark.parametrize("name", sorted(_SYNTHETIC))
+@pytest.mark.parametrize("before,after", _SURROUNDS)
+def test_a_secret_in_a_preview_never_survives_in_source_or_rendered_output(name, before, after):
+    secret = _SYNTHETIC[name]
+    body = f"prefix {before}{secret}{after} suffix"
+    preview, state = _previews(body)
+    assert "<REDACTED:" in preview
+    _assert_no_secret_material(preview, secret)
+    fp = work_catalogue.fingerprint(state)
+    source = next(p for p in work_catalogue._render_pages_unredacted(state, fp))["content"]  # generated source
+    rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]            # after the page redaction
+    for page_text in (source, rendered):
+        _assert_no_secret_material(page_text, secret)
+
+
+@pytest.mark.parametrize("name", sorted(_SYNTHETIC))
+def test_truncation_never_splits_a_secret_whatever_its_position(name):
+    secret = _SYNTHETIC[name]
+    for start in range(_LIMIT - len(secret) - 4, _LIMIT + 4):
+        body = "z" * start + " " + secret + " tail"
+        preview, state = _previews(body)
+        _assert_no_secret_material(preview, secret)
+        fp = work_catalogue.fingerprint(state)
+        rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+        _assert_no_secret_material(rendered, secret)
+
+
+def test_the_regression_would_catch_encode_before_detect(monkeypatch):
+    """Mutant: the first #248 design (encode, then cut, with detection only at page level) lets a secret that
+    contains the encoded word through the page redaction in a recoverable form. The tests above must fail it."""
+    def encode_first(body):
+        text = " ".join(work_catalogue._FENCE.sub(" ", work_catalogue._MD_LINK.sub(r"\1", str(body or ""))).split())
+        cut = len(text) > _LIMIT
+        text = work_catalogue._neutralise_word(work_catalogue._neutralise(text[:_LIMIT] if cut else text))
+        return text + ("…" if cut else "")
+
+    secret = _SYNTHETIC["TOKEN_WITH_WORD"]
+    monkeypatch.setattr(work_catalogue, "_preview", encode_first)
+    preview, state = _previews(f"prefix {secret} suffix")
+    fp = work_catalogue.fingerprint(state)
+    rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+    assert secret in _recoverable(rendered)  # the mutant leaks: proof the real tests are sensitive to the order
+
+
+def test_mask_secrets_is_the_canonical_detection_stage():
+    """_mask_secrets and redact() produce identical output wherever redact() can run."""
+    rng = random.Random(7)
+    pieces = [v for k, v in _SYNTHETIC.items() if not k.endswith("_WITH_WORD")] + ["plain words", "{{ password }}", "<VAR>", "$HOME", "changeme", " ", "x" * 41]
+    for _ in range(300):
+        text = " ".join(rng.choice(pieces) for _ in range(rng.randint(1, 8)))
+        assert work_catalogue._mask_secrets(text) == redact(text, label="work-catalogue").sanitised
+
+
+def test_a_fenced_secret_is_still_refused_by_the_canonical_fence_policy():
+    state = _state([_initiative(objective=f"```text\nprefix-{_TOKEN_SHAPED}-suffix\n```")])
+    with pytest.raises(DocumentRefusedError):
+        work_catalogue.render_pages(state, work_catalogue.fingerprint(state))
+
+
+# --------------------------------------------------------------------------
+# R2: every user-controlled field, not only previews.
+# --------------------------------------------------------------------------
+_PROSE_HAZARDS = [
+    "unbalanced { open", "stray } close", "{{ template }} {% tag %}", '{"a":{"b":1}} {"c":',
+    "a | b | c\n| x | y |", "line one\n# Fake heading\n## Another\nline four", "---\n===\n- item\n> quote",
+    "<div> unclosed <script>alert(1)</script> <a href=\"x", "`code with { brace` and `unclosed",
+    "```sh\necho {\n", "```\nclosed {}\n```\ntail }", "[peer](../work/initiatives/peer-1.md#x) and [web](https://example.invalid/a)",
+    f"{{{_TOKEN_SHAPED}}} and ({_ACCESS_KEY_SHAPED})", "tabs\tand\r\ncrlf\n\n\nblank",
+]
+_FIELDS = [
+    ("objective", {"work_state": "ACTIVE"}),
+    ("blocker_summary", {"work_state": "BLOCKED"}),
+    ("soak_success_criteria", {"work_state": "SOAKING", "soak_started_at": "2026-07-20T00:00:00Z", "soak_review_at": "2026-08-03T00:00:00Z"}),
+    ("soak_failure_conditions", {"work_state": "SOAKING", "soak_started_at": "2026-07-20T00:00:00Z", "soak_review_at": "2026-08-03T00:00:00Z"}),
+    ("parked_reason", {"work_state": "PARKED", "parked_indefinitely": True}),
+    ("title", {"work_state": "ACTIVE"}),
+    ("soak_monitoring_ref", {"work_state": "SOAKING", "soak_started_at": "2026-07-20T00:00:00Z", "soak_review_at": "2026-08-03T00:00:00Z"}),
+]
+
+
+def _heading_lines(content):
+    return [line for line in content.splitlines() if line.startswith("#")]
+
+
+def _layout_baseline(extra):
+    return _page(_state([_initiative(**extra)]))
+
+
+@pytest.mark.parametrize("hazard", _PROSE_HAZARDS)
+@pytest.mark.parametrize("field,extra", _FIELDS)
+def test_arbitrary_technical_text_in_any_field_publishes_and_keeps_the_layout(field, extra, hazard):
+    extra = dict(extra)
+    initiative = _initiative(**extra, **{field: hazard})
+    state = _state([initiative])
+    before = copy.deepcopy(state)
+    content = _page(state)
+    assert braces_balanced(content) and find_malformed_markers(content) == []
+    assert redact(content, label="work-catalogue").sanitised == content
+    # the layout is the baseline layout: same headings, balanced fences, same table shape
+    baseline = _layout_baseline(extra)
+    assert _heading_lines(content) == _heading_lines(baseline)
+    assert sum(1 for line in content.splitlines() if line.startswith("```")) % 2 == 0
+    rows = [line for line in content.splitlines() if line.startswith("| [example-upgrade]")]
+    assert rows and all(row.count("|") == 5 for row in rows)
+    for secret in (_TOKEN_SHAPED, _ACCESS_KEY_SHAPED):
+        assert secret not in content
+    assert state == before  # the record is never altered
+
+
+def test_a_title_with_the_column_delimiter_cannot_corrupt_the_table():
+    content = _page(_state([_initiative(title="left | right", work_state="ACTIVE")]))
+    row = next(line for line in content.splitlines() if line.startswith("| [example-upgrade]"))
+    assert row.count("|") == 5 and "left &#124; right" in row
+
+
+def test_a_completed_title_with_the_column_delimiter_cannot_corrupt_the_closure_table():
+    done = _initiative(title="a | b", work_state="COMPLETE", completed_at="2026-09-01T00:00:00Z")
+    content = _page(_state([done]))
+    row = next(line for line in content.splitlines() if line.startswith("| example-upgrade"))
+    assert row.count("|") == 5
+
+
+def test_supported_links_and_anchors_keep_working_in_every_prose_field():
+    objective = "See [peer](../work/initiatives/peer-1.md#x) and [web](https://example.invalid/a) and {braces}."
+    content = _page(_state([_initiative(work_state="ACTIVE", objective=objective, title="Title")]))
+    assert "[peer](#peer-1)" in content and "[web](https://example.invalid/a)" in content
+    assert "&#123;braces&#125;" in content
+    assert "### example-upgrade" in content and "](#example-upgrade)" in content
+
+
+def test_every_shown_activity_is_present_never_silently_omitted():
+    initiative = _initiative(work_state="ACTIVE")
+    activities = [{"activity_type": "NOTE", "body": body, "created_at": f"2026-09-{n + 1:02d}T00:00:00Z"}
+                  for n, body in enumerate(["old", "{ one", "} two", _KERLINK_LIKE, "redacted > three"])]
+    state = _state([initiative], details={initiative["initiative_id"]: {"activities": activities, "links": []}})
+    content = _page(state)
+    assert "Activity: 5 recorded, latest 3:" in content
+    shown = [line for line in content.splitlines() if line.startswith("- 2026-09-")]
+    assert [line.split(" · ")[0] for line in shown] == ["- 2026-09-03", "- 2026-09-04", "- 2026-09-05"]
+
+
+def test_a_genuine_malformed_marker_in_authored_prose_still_fails_closed_in_every_field():
+    for field, extra in _FIELDS:
+        state = _state([_initiative(**extra, **{field: "residue {<REDACTED:TOKEN:legacy>}} here"})])
+        with pytest.raises(MalformedMarkerError):
+            work_catalogue.render_pages(state, work_catalogue.fingerprint(state))
+
+
+def test_unclosed_fence_in_prose_cannot_swallow_the_rest_of_the_page():
+    content = _page(_state([_initiative(work_state="ACTIVE", objective="before\n```sh\nnever closed"),
+                            _initiative(initiative_id="00000000-0000-0000-0000-000000000009", initiative_key="later",
+                                        title="Later", work_state="BACKLOG")]))
+    assert sum(1 for line in content.splitlines() if line.startswith("```")) % 2 == 0
+    assert "### later" in content
+
+
+def test_the_fingerprint_is_computed_from_masked_previews_and_stays_stable():
+    state = _activity_state(f"token {_TOKEN_SHAPED} {{")
+    assert work_catalogue.fingerprint(state) == work_catalogue.fingerprint(copy.deepcopy(state))
+    assert _TOKEN_SHAPED not in json.dumps(work_catalogue._projection(state))
+
+
+# --- mutation coverage: each deliberate defect must be caught by the tests above ---------------------------
+_CANARY_FIELDS = [("objective", {"work_state": "ACTIVE"}), ("title", {"work_state": "ACTIVE"})]
+
+
+def _canary():
+    """True iff the catalogue stays publishable, secret-free and well-formed for the hazards that matter."""
+    try:
+        for secret in (_SYNTHETIC["TOKEN_WITH_WORD"], _SYNTHETIC["HEX_SECRET"]):
+            preview, state = _previews("prefix " + secret + " {")
+            fp = work_catalogue.fingerprint(state)
+            rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+            if secret in _recoverable(rendered) or secret in _recoverable(preview):
+                return False
+        content = _page(_state([_initiative(title="a | b", objective="x { y\n```\nopen", work_state="ACTIVE")]))
+        row = next(line for line in content.splitlines() if line.startswith("| [example-upgrade]"))
+        return row.count("|") == 5 and sum(1 for l in content.splitlines() if l.startswith("```")) % 2 == 0
+    except (AssertionError, MalformedMarkerError, DocumentRefusedError):
+        return False
+
+
+def test_the_canary_passes_on_the_real_implementation():
+    assert _canary() is True
+
+
+@pytest.mark.parametrize("name,attr,replacement", [
+    ("detection_disabled", "_mask_secrets", lambda text: text),
+    ("neutralisation_disabled", "_neutralise", lambda text: text),
+    ("cell_pipe_unescaped", "_cell", lambda value: work_catalogue._inline(value)),
+    ("detect_after_cut_only", "_preview", lambda body: work_catalogue._neutralise_word(work_catalogue._neutralise(
+        " ".join(str(body or "").split())[:_LIMIT]))),
+])
+def test_mutants_are_caught(monkeypatch, name, attr, replacement):
+    monkeypatch.setattr(work_catalogue, attr, replacement)
+    assert _canary() is False, f"mutant {name} survived"
+
+
+def test_unclosed_fence_mutant_is_caught(monkeypatch):
+    original = work_catalogue._safe_text
+    # Removing the fence closer is equivalent to _prose returning its body without the closing fence.
+    monkeypatch.setattr(work_catalogue, "_prose", lambda text: original(str(text or "").strip()))
+    assert _canary() is False
+
+
+# --------------------------------------------------------------------------
+# R1 (combined): surrounding-context matrix x truncation-offset matrix.
+# A protected placeholder wrapper must not let the cut leave partial secret material.
+# --------------------------------------------------------------------------
+def _windows(secret, size=10):
+    core = secret[len("Bearer "):] if secret.startswith("Bearer ") else secret
+    return {core[i:i + size] for i in range(len(core) - size + 1)}
+
+
+def _assert_no_partial_material(text, secret):
+    visible = _recoverable(text)
+    assert secret not in visible
+    for window in _windows(secret):
+        assert window not in visible, f"partial secret material survived: {window!r}"
+
+
+@pytest.mark.parametrize("name", sorted(_SYNTHETIC))
+@pytest.mark.parametrize("before,after", _SURROUNDS)
+def test_surround_and_truncation_offset_combined_leave_no_partial_secret_material(name, before, after):
+    secret = _SYNTHETIC[name]
+    wrapped = f"{before}{secret}{after}"
+    for start in range(_LIMIT - len(wrapped) - 3, _LIMIT + 4):
+        body = "z" * start + " " + wrapped + " tail"
+        preview, state = _previews(body)
+        _assert_no_partial_material(preview, secret)
+        fp = work_catalogue.fingerprint(state)
+        source = next(p for p in work_catalogue._render_pages_unredacted(state, fp))["content"]
+        rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+        _assert_no_partial_material(source, secret)
+        _assert_no_partial_material(rendered, secret)
+
+
+def test_documentation_placeholders_are_still_preserved_in_previews():
+    body = "set {{ password }} and <VAR> and $HOME and <api-token> and changeme then {{token}}"
+    assert work_catalogue._preview(body) == (
+        "set &#123;&#123; password &#125;&#125; and &lt;VAR&gt; and $HOME and &lt;api-token&gt; and changeme then "
+        "&#123;&#123;token&#125;&#125;")
+
+
+def test_combined_mutant_canonical_only_first_pass_is_caught(monkeypatch):
+    """Mutant: the previous first pass (canonical placeholder protection, no wrapper-blind detection)."""
+    def canonical_only(span):
+        masked, protected = _mask_protected(span)
+        for rule in DEFAULT_RULES:
+            masked = rule.pattern.sub(f"<REDACTED:{rule.marker_class}:work-catalogue>", masked)
+        return _unmask_protected(masked, protected)
+
+    monkeypatch.setattr(work_catalogue, "_mask_plain", canonical_only)
+    secret = _SYNTHETIC["TOKEN"]
+    leaked = False
+    for start in range(_LIMIT - len(secret) - 4, _LIMIT + 2):
+        preview, _ = _previews("z" * start + " <" + secret + "> tail")
+        if any(window in _recoverable(preview) for window in _windows(secret)):
+            leaked = True
+    assert leaked, "mutant survived: the combined matrix would not detect the old behaviour"

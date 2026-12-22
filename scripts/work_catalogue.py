@@ -60,12 +60,15 @@ sys.path.insert(0, str(ROOT / "scripts"))
 # such as DOCPLANE_API continue to come straight from the environment.
 from secret_source import read_secret  # noqa: E402
 
-from migration.redaction import redact  # noqa: E402
+from migration.redaction import (  # noqa: E402
+    DEFAULT_RULES, REDACTION_MARKER_RE, _mask_protected, _split_fences, _unmask_protected,
+    braces_balanced, find_malformed_markers, redact,
+)
 from schema_catalogue import Client  # noqa: E402  (shared API client)
 import schema_catalogue as sc  # noqa: E402
 
 GENERATOR_NAME = "work-catalogue"
-GENERATOR_VERSION = "2.1.0"
+GENERATOR_VERSION = "2.1.1"
 # 2: one catalogue page (work/index.md) with an anchored entry per open
 # initiative and a bounded recent-activity tail, replacing page-per-initiative
 # and per-queue pages. Full history is read from WORK (docplane_work_get).
@@ -127,31 +130,172 @@ _OLD_INITIATIVE_LINK = re.compile(
 )
 
 
-def _preview(body: Any) -> str:
-    """One line of plain text: links reduced to their text, fences dropped.
+# --------------------------------------------------------------------------------------------------------
+# Rendering recorded WORK text safely.
+#
+# Every free-text field the catalogue interpolates is user-controlled and may be arbitrary technical prose.
+# The finished page crosses the canonical redaction boundary (render_pages), which refuses a document with
+# unbalanced braces or a malformed marker. These primitives make any recorded text representable without
+# weakening that boundary, in a fixed ORDER that matters for secrets:
+#
+#   1. reduce      links to their text, fences dropped (previews), whitespace (one-line fields)
+#   2. detect      canonical secret detection on the COMPLETE text, so a secret is replaced whole and no
+#                  later step can interrupt it or leave a fragment the detectors no longer recognise
+#   3. truncate    (previews) only after detection, never inside a redaction marker
+#   4. neutralise  braces, "<" and ">" become HTML entities that render identically, in text that is no
+#                  longer secret-bearing and never inside a marker
+#
+# The page-level redact() still runs over the result and remains the fail-closed backstop. Stored WORK
+# records are never altered; everything here is derived.
+# --------------------------------------------------------------------------------------------------------
+_ENTITIES = str.maketrans({"{": "&#123;", "}": "&#125;", "<": "&lt;", ">": "&gt;"})
+_BRACE_ENTITIES = str.maketrans({"{": "&#123;", "}": "&#125;"})
+# The transform reads any "redacted"-shaped token (any case) it cannot parse as a marker as a malformed
+# marker. Only previews of historical activity text neutralise the word (one letter becomes an entity:
+# r&#101;dacted); in authored prose a genuine malformed marker stays a refusal.
+_REDACTED_WORD = re.compile(r"(r)(e)(dacted)", re.IGNORECASE)
 
-    A preview must not carry recorded links forward: historical bodies cite
-    page paths (including the retired per-initiative pages) that are preserved
-    in WORK as written, not re-published as live links here.
+
+_WRAPPERS = str.maketrans({"<": " ", ">": " ", "{": " ", "}": " "})
+
+
+def _mask_plain(span: str) -> str:
+    """Canonical rules over text outside fences. The canonical placeholder protection skips a bare
+    <angle-token> or {{mustache}}, so a secret wrapped that way would survive this stage and a later cut
+    could leave part of it. Detection therefore runs on a length-preserving copy in which the four wrapper
+    characters are blanks (a wrapper is never part of a secret, and blanks bound a match exactly as the
+    wrapper did), and each match is replaced in the original. Documentation placeholders contain no
+    detectable secret and are untouched."""
+    for rule in DEFAULT_RULES:
+        flat = span.translate(_WRAPPERS)
+        pieces, position = [], 0
+        for match in rule.pattern.finditer(flat):
+            pieces += [span[position:match.start()], f"<REDACTED:{rule.marker_class}:work-catalogue>"]
+            position = match.end()
+        pieces.append(span[position:])
+        span = "".join(pieces)
+    return span
+
+
+def _mask_secrets(text: str) -> str:
+    """The canonical detection stage (same rules and marker form as redact()), applied to any text without
+    redact()'s document-level post-conditions, so it can run before the presentation steps on text with
+    unbalanced braces. Fenced spans are left to the page-level redact(), whose fail-closed fence policy must
+    still decide them."""
+    return "".join(span if is_code else _mask_plain(span) for is_code, span in _split_fences(text))
+
+
+def _outside_markers(text: str, transform) -> str:
+    """Apply ``transform`` to the text between well-formed redaction markers, which are kept verbatim."""
+    out, position = [], 0
+    for marker in REDACTION_MARKER_RE.finditer(text):
+        out += [transform(text[position:marker.start()]), marker.group(0)]
+        position = marker.end()
+    out.append(transform(text[position:]))
+    return "".join(out)
+
+
+def _neutralise(text: str) -> str:
+    """Structural entities for braces, "<" and ">" in text that is already past detection. Markers are kept
+    verbatim; fenced code keeps its text and only entity-escapes braces when the block is itself unbalanced
+    (a literal brace in a code block cannot be left to unbalance the page)."""
+    out = []
+    for is_code, span in _split_fences(text):
+        if is_code:
+            out.append(span if braces_balanced(span) else span.translate(_BRACE_ENTITIES))
+        else:
+            out.append(_outside_markers(span, lambda part: part.translate(_ENTITIES)))
+    return "".join(out)
+
+
+def _neutralise_word(text: str) -> str:
+    return _outside_markers(text, lambda part: _REDACTED_WORD.sub(
+        lambda m: f"{m.group(1)}&#{ord(m.group(2))};{m.group(3)}", part))
+
+
+def _present(text: str) -> str:
+    """Detect, neutralise, detect again. The second detection sees text whose "<...>" and "{{...}}" wrappers
+    are now entities: the canonical rules treat a bare <angle-token> or {{mustache}} as a documentation
+    placeholder and skip it, and the page-level redact() reads it once encoded, so the generated source is
+    checked at the same point. After two passes every detectable secret is a marker and no later,
+    purely cosmetic step can interrupt one."""
+    return _mask_secrets(_neutralise(_mask_secrets(text)))
+
+
+def _safe_text(text: str, *, tolerate_marker_residue: bool = False) -> str:
+    """Detection and neutralisation for authored text. A genuine malformed marker in it is left untouched so
+    the page-level redact() still refuses the page (fail closed); it is checked on the ORIGINAL text."""
+    if not tolerate_marker_residue and find_malformed_markers(text):
+        return text
+    present = _present(text)
+    return _neutralise_word(present) if tolerate_marker_residue else present
+
+
+def _inline(value: Any) -> str:
+    """A one-line field (title, reference, link fields): whitespace collapsed, then safe."""
+    return _safe_text(" ".join(str(value or "").split()))
+
+
+def _cell(value: Any) -> str:
+    """A Markdown table cell: one safe line that cannot contain the column delimiter."""
+    return _inline(value).replace("|", "&#124;")
+
+
+def _first_line(text: Any) -> str:
+    """The first non-blank line of free text, as the Markdown it was written in, minus fences and with
+    retired per-initiative links resolved: the one-line summary shown in a queue table."""
+    text = _OLD_INITIATIVE_LINK.sub(r"](#\1)", _FENCE.sub(" ", str(text or "")))
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
+
+
+def _preview(body: Any) -> str:
+    """One line of safe plain text derived from a recorded activity body (never alters the record).
+
+    Links are reduced to their text and fences dropped: a preview must not carry recorded links forward
+    (historical bodies cite page paths, including retired per-initiative pages, that stay in WORK as
+    written, not as live links here). Secrets are detected on the complete text FIRST; the result is then
+    cut to _ACTIVITY_PREVIEW_CHARS characters, never inside a redaction marker, and only afterwards
+    neutralised, so no step can cut or interrupt a secret and entities are never split. Previews tolerate
+    the word "redacted" and marker residue: they summarise historical text, which must never block
+    publication.
     """
     text = _FENCE.sub(" ", _MD_LINK.sub(r"\1", str(body or "")))
-    text = " ".join(text.split())
-    if len(text) > _ACTIVITY_PREVIEW_CHARS:
-        text = text[:_ACTIVITY_PREVIEW_CHARS].rstrip() + "…"
-    return text
+    text = _mask_secrets(" ".join(text.split()))
+    cut = len(text) > _ACTIVITY_PREVIEW_CHARS
+    if cut:
+        end = _ACTIVITY_PREVIEW_CHARS
+        for marker in REDACTION_MARKER_RE.finditer(text):
+            if marker.start() < end < marker.end():
+                end = marker.start()
+                break
+        text = text[:end].rstrip()
+    return _neutralise_word(_present(text)) + ("…" if cut else "")
 
 
 def _prose(text: Any) -> str:
-    """Initiative free text placed inside an entry.
+    """Initiative free text placed inside an entry (multi-line allowed).
 
     Leading '#' is escaped so an objective cannot open a heading that would
-    break the catalogue's anchor structure, and links to a retired
-    per-initiative page resolve to that initiative's entry instead.
+    break the catalogue's anchor structure, links to a retired per-initiative
+    page resolve to that initiative's entry instead, an unclosed code fence is
+    closed so it cannot swallow the rest of the page, and the text is made safe
+    (see the ordering above).
     """
     lines = []
     for line in str(text or "").strip().splitlines():
         lines.append("\\" + line if line.lstrip().startswith("#") else line)
-    return _OLD_INITIATIVE_LINK.sub(r"](#\1)", "\n".join(lines))
+    body = _OLD_INITIATIVE_LINK.sub(r"](#\1)", "\n".join(lines))
+    if any(line.startswith("```") for is_code, span in _split_fences(body) if not is_code
+           for line in span.splitlines()):
+        body += "\n```"
+    return _safe_text(body)
+
+
+def _bullet(label: str, value: Any) -> str:
+    """A list item whose text is free prose. A prose block that opens with a code fence cannot share the
+    item's first line (a fence must start its own line), so it follows the label on the next line."""
+    prose = _prose(value)
+    return f"- {label}:\n{prose}" if prose.startswith("```") else f"- {label}: {prose}"
 
 
 def _projection(state: dict[str, Any]) -> dict[str, Any]:
@@ -353,8 +497,8 @@ def _row_line(row: dict[str, Any]) -> str:
     if row.get("review_due_at"):
         extras.append(f"review {row['review_due_at'][:10]}")
     meta = f" · {' · '.join(extras)}" if extras else ""
-    objective = _prose(row.get("objective")).splitlines()[0] if row.get("objective") else ""
-    return f"| [{row['key']}](#{row['key']}) | {row['title']} | {row['priority']} | {objective}{meta} |"
+    objective = _cell(_first_line(row.get("objective")))
+    return f"| [{row['key']}](#{row['key']}) | {_cell(row['title'])} | {row['priority']} | {objective}{meta} |"
 
 
 def _entry(row: dict[str, Any]) -> list[str]:
@@ -363,7 +507,7 @@ def _entry(row: dict[str, Any]) -> list[str]:
     lines = [
         f"### {row['key']}",
         "",
-        f"**{row['title']}** · {row['state']} · priority {row['priority']}",
+        f"**{_inline(row['title'])}** · {row['state']} · priority {row['priority']}",
         "",
         f"- ID: `{row['id']}`",
     ]
@@ -372,24 +516,25 @@ def _entry(row: dict[str, Any]) -> list[str]:
     if row.get("review_due_at"):
         lines += [f"- Review due: {row['review_due_at'][:10]}"]
     if row.get("blocker_summary"):
-        lines += [f"- Blocked on: {_prose(row['blocker_summary'])}"]
+        lines += [_bullet("Blocked on", row["blocker_summary"])]
     soak = row.get("soak") or {}
     if row["state"] == "SOAKING":
         if soak.get("soak_started_at"):
             lines += [f"- Soaking since {soak['soak_started_at'][:10]}, review {str(soak.get('soak_review_at') or '')[:10]}"]
         if soak.get("soak_monitoring_ref"):
-            lines += [f"- Watched by: `{soak['soak_monitoring_ref']}`"]
+            lines += [f"- Watched by: `{_inline(soak['soak_monitoring_ref']).replace('`', chr(39))}`"]
         if soak.get("soak_success_criteria"):
-            lines += [f"- Success: {_prose(soak['soak_success_criteria'])}"]
+            lines += [_bullet("Success", soak["soak_success_criteria"])]
         if soak.get("soak_failure_conditions"):
-            lines += [f"- Failure: {_prose(soak['soak_failure_conditions'])}"]
+            lines += [_bullet("Failure", soak["soak_failure_conditions"])]
     if row["state"] == "PARKED":
         parked = row["parked"]
         when = "indefinitely" if parked.get("indefinitely") else f"review {str(parked.get('review_at') or '')[:10]}"
-        reason = _prose(parked.get("reason"))
-        lines += [f"- Parked ({when}){': ' + reason if reason else ''}"]
+        label = f"Parked ({when})"
+        lines += [_bullet(label, parked["reason"]) if parked.get("reason") else f"- {label}"]
     for link in row.get("links") or []:
-        lines += [f"- Linked: {link['relation']} → {link['resource_type']} `{link['resource_id']}`"]
+        lines += [f"- Linked: {_inline(link['relation'])} → {_inline(link['resource_type'])} "
+                  f"`{_inline(link['resource_id']).replace('`', chr(39))}`"]
     if row.get("objective"):
         lines += ["", _prose(row["objective"])]
     count = row.get("activity_count", 0)
@@ -430,7 +575,7 @@ def _completed_section(projection: dict[str, Any]) -> list[str]:
     for row in rows:
         dispositions = row["dispositions"]
         gate = " / ".join(str(dispositions.get(domain) or "—") for domain in ("know", "model", "observe"))
-        lines += [f"| {row['key']} | {row['title']} | {str(row.get('completed_at') or '')[:10]} | {gate} |"]
+        lines += [f"| {row['key']} | {_cell(row['title'])} | {str(row.get('completed_at') or '')[:10]} | {gate} |"]
     return lines + ["", "The three-column gate shows each closure disposition — a `DEFERRED` is a visible gap, not a pass.", ""]
 
 
