@@ -15,10 +15,13 @@ LABEL org.opencontainers.image.revision=${GIT_SHA} \
       org.opencontainers.image.source="https://github.com/cpaumelle/docplane"
 
 WORKDIR /app
-COPY docs-api/requirements.txt ./requirements.txt
+COPY docs-api/requirements.txt docs-api/constraints.txt ./
 RUN apt-get update \
     && apt-get install -y --no-install-recommends rsync curl \
-    && pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir -r requirements.txt -c constraints.txt \
+    && pip list --format=freeze | grep -viE '^(pip|setuptools|wheel)==' | tr 'A-Z_' 'a-z-' | LC_ALL=C sort > /tmp/installed.lock \
+    && grep -vE '^[[:space:]]*(#|$)' constraints.txt | tr 'A-Z_' 'a-z-' | LC_ALL=C sort | diff -u - /tmp/installed.lock \
+    && rm -f /tmp/installed.lock \
     && useradd --create-home --uid 10001 docplane \
     && rm -rf /var/lib/apt/lists/*
 
