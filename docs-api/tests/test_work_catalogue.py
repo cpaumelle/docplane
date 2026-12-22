@@ -1083,7 +1083,7 @@ def test_reported_failure_the_cut_is_inside_a_brace_pair_and_previously_broke_th
 
 @pytest.mark.parametrize("offset", range(-6, 7))
 def test_truncation_boundary_with_a_brace_pair_straddling_the_limit(offset):
-    body = "a" * (_LIMIT + offset) + "{x}"
+    body = "z" * (_LIMIT + offset) + "{x}"
     preview, _ = _previews(body)
     _assert_catalogue_publishable(body)
     assert "{" not in preview and "}" not in preview
@@ -1091,9 +1091,9 @@ def test_truncation_boundary_with_a_brace_pair_straddling_the_limit(offset):
 
 @pytest.mark.parametrize("length,truncated", [(_LIMIT - 1, False), (_LIMIT, False), (_LIMIT + 1, True), (_LIMIT + 50, True)])
 def test_preview_length_convention_is_unchanged_at_the_limit(length, truncated):
-    preview, _ = _previews("a" * length)
+    preview, _ = _previews("z" * length)
     assert preview.endswith("…") is truncated
-    assert preview == ("a" * _LIMIT + "…" if truncated else "a" * length)
+    assert preview == ("z" * _LIMIT + "…" if truncated else "z" * length)
 
 
 @pytest.mark.parametrize("name,body", [
@@ -1123,7 +1123,7 @@ def test_every_class_of_preview_text_renders_a_publishable_catalogue(name, body)
 
 def test_a_well_formed_redaction_marker_is_never_cut_in_half():
     for pad in range(_LIMIT - len(_MARKER) - 3, _LIMIT + 3):
-        body = "a" * pad + _MARKER + " tail"
+        body = "z" * pad + _MARKER + " tail"
         preview, _ = _previews(body)
         _assert_catalogue_publishable(body)
         # either the whole marker is present or none of it is
@@ -1213,3 +1213,253 @@ def test_publication_recovers_after_a_failed_attempt_with_replay_safe_keys(monke
     assert any(p.endswith("/publish") for p, _k in second)
     assert all(k.startswith(f"work-catalogue:{work_catalogue.GENERATOR_VERSION}:") for _p, k in second if k.startswith("work-catalogue"))
     assert work_catalogue.GENERATOR_VERSION != "2.1.0"  # a corrected generator never replays an older attempt
+
+
+# --------------------------------------------------------------------------
+# R1: presentation transforms must never weaken secret detection.
+# All values are SYNTHETIC shapes built from filler; none is a credential.
+# --------------------------------------------------------------------------
+import copy  # noqa: E402
+
+from migration.redaction import DEFAULT_RULES  # noqa: E402
+
+_SYNTHETIC = {
+    "ACCESS_KEY": "AKIA" + "Q" * 16,
+    "TOKEN": "ghp_" + "w" * 36,
+    "BEARER": "Bearer " + "Z" * 24,
+    "HEX_SECRET": "0123456789abcdef" * 3,
+    # The same detector shapes, built so the secret CONTAINS the word the preview encoder rewrites.
+    "TOKEN_WITH_WORD": "ghp_" + ("redacted" * 5)[:36],
+    "BEARER_WITH_WORD": "Bearer " + ("Redacted" * 4)[:24],
+}
+
+
+def test_every_default_detector_is_exercised_by_a_synthetic_secret():
+    shapes = {name: value for name, value in _SYNTHETIC.items() if not name.endswith("_WITH_WORD")}
+    for rule in DEFAULT_RULES:
+        assert rule.marker_class in shapes, f"no synthetic secret for detector {rule.marker_class}"
+        assert rule.pattern.search(shapes[rule.marker_class]), rule.marker_class
+    for name in ("TOKEN_WITH_WORD", "BEARER_WITH_WORD"):
+        assert any(rule.pattern.search(_SYNTHETIC[name]) for rule in DEFAULT_RULES), name
+
+
+def _recoverable(text):
+    """What a reader (or a script) can recover from rendered text."""
+    return html.unescape(text)
+
+
+def _assert_no_secret_material(text, secret):
+    visible = _recoverable(text)
+    assert secret not in visible
+    # no usable fragment either: neither end of the secret may survive next to its neighbours
+    core = secret.split(" ")[-1]
+    assert core[:12] not in visible and core[-12:] not in visible
+
+
+_SURROUNDS = [("", ""), ("{", "}"), ("{{", "}}"), ("<", ">"), ("`", "`"), ("[", "](x)"), ("(", ")"), ("redacted ", " REDACTED >"),
+              ("\n", "\n"), ("{<", ">}")]
+
+
+@pytest.mark.parametrize("name", sorted(_SYNTHETIC))
+@pytest.mark.parametrize("before,after", _SURROUNDS)
+def test_a_secret_in_a_preview_never_survives_in_source_or_rendered_output(name, before, after):
+    secret = _SYNTHETIC[name]
+    body = f"prefix {before}{secret}{after} suffix"
+    preview, state = _previews(body)
+    assert "<REDACTED:" in preview
+    _assert_no_secret_material(preview, secret)
+    fp = work_catalogue.fingerprint(state)
+    source = next(p for p in work_catalogue._render_pages_unredacted(state, fp))["content"]  # generated source
+    rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]            # after the page redaction
+    for page_text in (source, rendered):
+        _assert_no_secret_material(page_text, secret)
+
+
+@pytest.mark.parametrize("name", sorted(_SYNTHETIC))
+def test_truncation_never_splits_a_secret_whatever_its_position(name):
+    secret = _SYNTHETIC[name]
+    for start in range(_LIMIT - len(secret) - 4, _LIMIT + 4):
+        body = "z" * start + " " + secret + " tail"
+        preview, state = _previews(body)
+        _assert_no_secret_material(preview, secret)
+        fp = work_catalogue.fingerprint(state)
+        rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+        _assert_no_secret_material(rendered, secret)
+
+
+def test_the_regression_would_catch_encode_before_detect(monkeypatch):
+    """Mutant: the first #248 design (encode, then cut, with detection only at page level) lets a secret that
+    contains the encoded word through the page redaction in a recoverable form. The tests above must fail it."""
+    def encode_first(body):
+        text = " ".join(work_catalogue._FENCE.sub(" ", work_catalogue._MD_LINK.sub(r"\1", str(body or ""))).split())
+        cut = len(text) > _LIMIT
+        text = work_catalogue._neutralise_word(work_catalogue._neutralise(text[:_LIMIT] if cut else text))
+        return text + ("…" if cut else "")
+
+    secret = _SYNTHETIC["TOKEN_WITH_WORD"]
+    monkeypatch.setattr(work_catalogue, "_preview", encode_first)
+    preview, state = _previews(f"prefix {secret} suffix")
+    fp = work_catalogue.fingerprint(state)
+    rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+    assert secret in _recoverable(rendered)  # the mutant leaks: proof the real tests are sensitive to the order
+
+
+def test_mask_secrets_is_the_canonical_detection_stage():
+    """_mask_secrets and redact() produce identical output wherever redact() can run."""
+    rng = random.Random(7)
+    pieces = [v for k, v in _SYNTHETIC.items() if not k.endswith("_WITH_WORD")] + ["plain words", "{{ password }}", "<VAR>", "$HOME", "changeme", " ", "x" * 41]
+    for _ in range(300):
+        text = " ".join(rng.choice(pieces) for _ in range(rng.randint(1, 8)))
+        assert work_catalogue._mask_secrets(text) == redact(text, label="work-catalogue").sanitised
+
+
+def test_a_fenced_secret_is_still_refused_by_the_canonical_fence_policy():
+    state = _state([_initiative(objective=f"```text\nprefix-{_TOKEN_SHAPED}-suffix\n```")])
+    with pytest.raises(DocumentRefusedError):
+        work_catalogue.render_pages(state, work_catalogue.fingerprint(state))
+
+
+# --------------------------------------------------------------------------
+# R2: every user-controlled field, not only previews.
+# --------------------------------------------------------------------------
+_PROSE_HAZARDS = [
+    "unbalanced { open", "stray } close", "{{ template }} {% tag %}", '{"a":{"b":1}} {"c":',
+    "a | b | c\n| x | y |", "line one\n# Fake heading\n## Another\nline four", "---\n===\n- item\n> quote",
+    "<div> unclosed <script>alert(1)</script> <a href=\"x", "`code with { brace` and `unclosed",
+    "```sh\necho {\n", "```\nclosed {}\n```\ntail }", "[peer](../work/initiatives/peer-1.md#x) and [web](https://example.invalid/a)",
+    f"{{{_TOKEN_SHAPED}}} and ({_ACCESS_KEY_SHAPED})", "tabs\tand\r\ncrlf\n\n\nblank",
+]
+_FIELDS = [
+    ("objective", {"work_state": "ACTIVE"}),
+    ("blocker_summary", {"work_state": "BLOCKED"}),
+    ("soak_success_criteria", {"work_state": "SOAKING", "soak_started_at": "2026-07-20T00:00:00Z", "soak_review_at": "2026-08-03T00:00:00Z"}),
+    ("soak_failure_conditions", {"work_state": "SOAKING", "soak_started_at": "2026-07-20T00:00:00Z", "soak_review_at": "2026-08-03T00:00:00Z"}),
+    ("parked_reason", {"work_state": "PARKED", "parked_indefinitely": True}),
+    ("title", {"work_state": "ACTIVE"}),
+    ("soak_monitoring_ref", {"work_state": "SOAKING", "soak_started_at": "2026-07-20T00:00:00Z", "soak_review_at": "2026-08-03T00:00:00Z"}),
+]
+
+
+def _heading_lines(content):
+    return [line for line in content.splitlines() if line.startswith("#")]
+
+
+def _layout_baseline(extra):
+    return _page(_state([_initiative(**extra)]))
+
+
+@pytest.mark.parametrize("hazard", _PROSE_HAZARDS)
+@pytest.mark.parametrize("field,extra", _FIELDS)
+def test_arbitrary_technical_text_in_any_field_publishes_and_keeps_the_layout(field, extra, hazard):
+    extra = dict(extra)
+    initiative = _initiative(**extra, **{field: hazard})
+    state = _state([initiative])
+    before = copy.deepcopy(state)
+    content = _page(state)
+    assert braces_balanced(content) and find_malformed_markers(content) == []
+    assert redact(content, label="work-catalogue").sanitised == content
+    # the layout is the baseline layout: same headings, balanced fences, same table shape
+    baseline = _layout_baseline(extra)
+    assert _heading_lines(content) == _heading_lines(baseline)
+    assert sum(1 for line in content.splitlines() if line.startswith("```")) % 2 == 0
+    rows = [line for line in content.splitlines() if line.startswith("| [example-upgrade]")]
+    assert rows and all(row.count("|") == 5 for row in rows)
+    for secret in (_TOKEN_SHAPED, _ACCESS_KEY_SHAPED):
+        assert secret not in content
+    assert state == before  # the record is never altered
+
+
+def test_a_title_with_the_column_delimiter_cannot_corrupt_the_table():
+    content = _page(_state([_initiative(title="left | right", work_state="ACTIVE")]))
+    row = next(line for line in content.splitlines() if line.startswith("| [example-upgrade]"))
+    assert row.count("|") == 5 and "left &#124; right" in row
+
+
+def test_a_completed_title_with_the_column_delimiter_cannot_corrupt_the_closure_table():
+    done = _initiative(title="a | b", work_state="COMPLETE", completed_at="2026-09-01T00:00:00Z")
+    content = _page(_state([done]))
+    row = next(line for line in content.splitlines() if line.startswith("| example-upgrade"))
+    assert row.count("|") == 5
+
+
+def test_supported_links_and_anchors_keep_working_in_every_prose_field():
+    objective = "See [peer](../work/initiatives/peer-1.md#x) and [web](https://example.invalid/a) and {braces}."
+    content = _page(_state([_initiative(work_state="ACTIVE", objective=objective, title="Title")]))
+    assert "[peer](#peer-1)" in content and "[web](https://example.invalid/a)" in content
+    assert "&#123;braces&#125;" in content
+    assert "### example-upgrade" in content and "](#example-upgrade)" in content
+
+
+def test_every_shown_activity_is_present_never_silently_omitted():
+    initiative = _initiative(work_state="ACTIVE")
+    activities = [{"activity_type": "NOTE", "body": body, "created_at": f"2026-09-{n + 1:02d}T00:00:00Z"}
+                  for n, body in enumerate(["old", "{ one", "} two", _KERLINK_LIKE, "redacted > three"])]
+    state = _state([initiative], details={initiative["initiative_id"]: {"activities": activities, "links": []}})
+    content = _page(state)
+    assert "Activity: 5 recorded, latest 3:" in content
+    shown = [line for line in content.splitlines() if line.startswith("- 2026-09-")]
+    assert [line.split(" · ")[0] for line in shown] == ["- 2026-09-03", "- 2026-09-04", "- 2026-09-05"]
+
+
+def test_a_genuine_malformed_marker_in_authored_prose_still_fails_closed_in_every_field():
+    for field, extra in _FIELDS:
+        state = _state([_initiative(**extra, **{field: "residue {<REDACTED:TOKEN:legacy>}} here"})])
+        with pytest.raises(MalformedMarkerError):
+            work_catalogue.render_pages(state, work_catalogue.fingerprint(state))
+
+
+def test_unclosed_fence_in_prose_cannot_swallow_the_rest_of_the_page():
+    content = _page(_state([_initiative(work_state="ACTIVE", objective="before\n```sh\nnever closed"),
+                            _initiative(initiative_id="00000000-0000-0000-0000-000000000009", initiative_key="later",
+                                        title="Later", work_state="BACKLOG")]))
+    assert sum(1 for line in content.splitlines() if line.startswith("```")) % 2 == 0
+    assert "### later" in content
+
+
+def test_the_fingerprint_is_computed_from_masked_previews_and_stays_stable():
+    state = _activity_state(f"token {_TOKEN_SHAPED} {{")
+    assert work_catalogue.fingerprint(state) == work_catalogue.fingerprint(copy.deepcopy(state))
+    assert _TOKEN_SHAPED not in json.dumps(work_catalogue._projection(state))
+
+
+# --- mutation coverage: each deliberate defect must be caught by the tests above ---------------------------
+_CANARY_FIELDS = [("objective", {"work_state": "ACTIVE"}), ("title", {"work_state": "ACTIVE"})]
+
+
+def _canary():
+    """True iff the catalogue stays publishable, secret-free and well-formed for the hazards that matter."""
+    try:
+        for secret in (_SYNTHETIC["TOKEN_WITH_WORD"], _SYNTHETIC["HEX_SECRET"]):
+            preview, state = _previews("prefix " + secret + " {")
+            fp = work_catalogue.fingerprint(state)
+            rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+            if secret in _recoverable(rendered) or secret in _recoverable(preview):
+                return False
+        content = _page(_state([_initiative(title="a | b", objective="x { y\n```\nopen", work_state="ACTIVE")]))
+        row = next(line for line in content.splitlines() if line.startswith("| [example-upgrade]"))
+        return row.count("|") == 5 and sum(1 for l in content.splitlines() if l.startswith("```")) % 2 == 0
+    except (AssertionError, MalformedMarkerError, DocumentRefusedError):
+        return False
+
+
+def test_the_canary_passes_on_the_real_implementation():
+    assert _canary() is True
+
+
+@pytest.mark.parametrize("name,attr,replacement", [
+    ("detection_disabled", "_mask_secrets", lambda text: text),
+    ("neutralisation_disabled", "_neutralise", lambda text: text),
+    ("cell_pipe_unescaped", "_cell", lambda value: work_catalogue._inline(value)),
+    ("detect_after_cut_only", "_preview", lambda body: work_catalogue._neutralise_word(work_catalogue._neutralise(
+        " ".join(str(body or "").split())[:_LIMIT]))),
+])
+def test_mutants_are_caught(monkeypatch, name, attr, replacement):
+    monkeypatch.setattr(work_catalogue, attr, replacement)
+    assert _canary() is False, f"mutant {name} survived"
+
+
+def test_unclosed_fence_mutant_is_caught(monkeypatch):
+    original = work_catalogue._safe_text
+    # Removing the fence closer is equivalent to _prose returning its body without the closing fence.
+    monkeypatch.setattr(work_catalogue, "_prose", lambda text: original(str(text or "").strip()))
+    assert _canary() is False

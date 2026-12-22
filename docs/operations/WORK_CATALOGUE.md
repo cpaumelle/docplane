@@ -31,10 +31,15 @@ initiative never changes DocPlane page cardinality.
   with the entry's UUID (redacted bodies, paged with `activity_offset`), the
   REST `GET /api/v1/initiatives/{id}?activity_bodies=redacted`, or the
   dashboard.
-- **Previews** reduce recorded links to their text and drop code fences. They are cut to 280 characters
-  (never inside a redaction marker) and then rendered as safe plain text: braces, `<`, `>` and the word
-  "redacted" become HTML entities, so no recorded text can unbalance the page for the canonical redaction
-  transform. The stored activity is never altered.
+- **Previews** reduce recorded links to their text and drop code fences.
+- **Free text is made safe in a fixed order**: every user-controlled field (previews, titles, objectives,
+  blocker, soak and parking text, link fields) goes through secret detection on the complete text first,
+  then truncation (previews only, to 280 characters, never inside a redaction marker), then entity
+  neutralisation of braces, `<` and `>`, then a second detection pass. Secrets are therefore always
+  replaced whole, and a cosmetic step can never interrupt one. Table cells are one line with `|` escaped;
+  an unclosed code fence in prose is closed; the page-level redaction still runs last and still refuses
+  fenced secrets and genuine malformed markers in authored text. Previews, which summarise historical
+  text, also neutralise the word "redacted".
   Stored activity bodies are never rewritten; they keep whatever paths they
   cited when written. Links in objective, blocker and soak text that point at
   a retired `initiatives/<key>.md` page render as the entry anchor.
