@@ -1221,7 +1221,7 @@ def test_publication_recovers_after_a_failed_attempt_with_replay_safe_keys(monke
 # --------------------------------------------------------------------------
 import copy  # noqa: E402
 
-from migration.redaction import DEFAULT_RULES  # noqa: E402
+from migration.redaction import DEFAULT_RULES, _mask_protected, _unmask_protected  # noqa: E402
 
 _SYNTHETIC = {
     "ACCESS_KEY": "AKIA" + "Q" * 16,
@@ -1463,3 +1463,60 @@ def test_unclosed_fence_mutant_is_caught(monkeypatch):
     # Removing the fence closer is equivalent to _prose returning its body without the closing fence.
     monkeypatch.setattr(work_catalogue, "_prose", lambda text: original(str(text or "").strip()))
     assert _canary() is False
+
+
+# --------------------------------------------------------------------------
+# R1 (combined): surrounding-context matrix x truncation-offset matrix.
+# A protected placeholder wrapper must not let the cut leave partial secret material.
+# --------------------------------------------------------------------------
+def _windows(secret, size=10):
+    core = secret[len("Bearer "):] if secret.startswith("Bearer ") else secret
+    return {core[i:i + size] for i in range(len(core) - size + 1)}
+
+
+def _assert_no_partial_material(text, secret):
+    visible = _recoverable(text)
+    assert secret not in visible
+    for window in _windows(secret):
+        assert window not in visible, f"partial secret material survived: {window!r}"
+
+
+@pytest.mark.parametrize("name", sorted(_SYNTHETIC))
+@pytest.mark.parametrize("before,after", _SURROUNDS)
+def test_surround_and_truncation_offset_combined_leave_no_partial_secret_material(name, before, after):
+    secret = _SYNTHETIC[name]
+    wrapped = f"{before}{secret}{after}"
+    for start in range(_LIMIT - len(wrapped) - 3, _LIMIT + 4):
+        body = "z" * start + " " + wrapped + " tail"
+        preview, state = _previews(body)
+        _assert_no_partial_material(preview, secret)
+        fp = work_catalogue.fingerprint(state)
+        source = next(p for p in work_catalogue._render_pages_unredacted(state, fp))["content"]
+        rendered = next(p for p in work_catalogue.render_pages(state, fp))["content"]
+        _assert_no_partial_material(source, secret)
+        _assert_no_partial_material(rendered, secret)
+
+
+def test_documentation_placeholders_are_still_preserved_in_previews():
+    body = "set {{ password }} and <VAR> and $HOME and <api-token> and changeme then {{token}}"
+    assert work_catalogue._preview(body) == (
+        "set &#123;&#123; password &#125;&#125; and &lt;VAR&gt; and $HOME and &lt;api-token&gt; and changeme then "
+        "&#123;&#123;token&#125;&#125;")
+
+
+def test_combined_mutant_canonical_only_first_pass_is_caught(monkeypatch):
+    """Mutant: the previous first pass (canonical placeholder protection, no wrapper-blind detection)."""
+    def canonical_only(span):
+        masked, protected = _mask_protected(span)
+        for rule in DEFAULT_RULES:
+            masked = rule.pattern.sub(f"<REDACTED:{rule.marker_class}:work-catalogue>", masked)
+        return _unmask_protected(masked, protected)
+
+    monkeypatch.setattr(work_catalogue, "_mask_plain", canonical_only)
+    secret = _SYNTHETIC["TOKEN"]
+    leaked = False
+    for start in range(_LIMIT - len(secret) - 4, _LIMIT + 2):
+        preview, _ = _previews("z" * start + " <" + secret + "> tail")
+        if any(window in _recoverable(preview) for window in _windows(secret)):
+            leaked = True
+    assert leaked, "mutant survived: the combined matrix would not detect the old behaviour"

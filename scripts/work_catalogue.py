@@ -156,22 +156,33 @@ _BRACE_ENTITIES = str.maketrans({"{": "&#123;", "}": "&#125;"})
 _REDACTED_WORD = re.compile(r"(r)(e)(dacted)", re.IGNORECASE)
 
 
+_WRAPPERS = str.maketrans({"<": " ", ">": " ", "{": " ", "}": " "})
+
+
+def _mask_plain(span: str) -> str:
+    """Canonical rules over text outside fences. The canonical placeholder protection skips a bare
+    <angle-token> or {{mustache}}, so a secret wrapped that way would survive this stage and a later cut
+    could leave part of it. Detection therefore runs on a length-preserving copy in which the four wrapper
+    characters are blanks (a wrapper is never part of a secret, and blanks bound a match exactly as the
+    wrapper did), and each match is replaced in the original. Documentation placeholders contain no
+    detectable secret and are untouched."""
+    for rule in DEFAULT_RULES:
+        flat = span.translate(_WRAPPERS)
+        pieces, position = [], 0
+        for match in rule.pattern.finditer(flat):
+            pieces += [span[position:match.start()], f"<REDACTED:{rule.marker_class}:work-catalogue>"]
+            position = match.end()
+        pieces.append(span[position:])
+        span = "".join(pieces)
+    return span
+
+
 def _mask_secrets(text: str) -> str:
-    """The canonical detection stage (same rules, placeholder protection and marker form as redact()),
-    applied to any text without redact()'s document-level post-conditions, so it can run before the
-    presentation steps on text that has unbalanced braces. Fenced spans are left to the page-level
-    redact(), whose fail-closed fence policy must still decide them."""
-    out = []
-    for is_code, span in _split_fences(text):
-        if is_code:
-            out.append(span)
-            continue
-        masked, protected = _mask_protected(span)
-        for rule in DEFAULT_RULES:
-            masked = rule.pattern.sub(
-                lambda _m, marker_class=rule.marker_class: f"<REDACTED:{marker_class}:work-catalogue>", masked)
-        out.append(_unmask_protected(masked, protected))
-    return "".join(out)
+    """The canonical detection stage (same rules and marker form as redact()), applied to any text without
+    redact()'s document-level post-conditions, so it can run before the presentation steps on text with
+    unbalanced braces. Fenced spans are left to the page-level redact(), whose fail-closed fence policy must
+    still decide them."""
+    return "".join(span if is_code else _mask_plain(span) for is_code, span in _split_fences(text))
 
 
 def _outside_markers(text: str, transform) -> str:
