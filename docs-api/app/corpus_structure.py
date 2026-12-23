@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 from app.maintenance_policy import review_flags
 
-GENERATOR_VERSION = "1.0.0"
+GENERATOR_VERSION = "1.1.0"
 VALID_LIFECYCLES = {
     "REFERENCE",
     "OPERATION",
@@ -28,6 +28,11 @@ _COMMENT_RE = re.compile(r"<!--\s*lifecycle:\s*([A-Za-z_-]+)\s*-->", re.IGNORECA
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _STEM_RE = re.compile(r"^[a-z0-9]+", re.IGNORECASE)
 DIRECT_PAGE_THRESHOLD = 10
+# Governed archive namespaces: a directory with a path segment named exactly like one of these
+# is retained history whose pages are expected to be archived. Defined, with the rest of the
+# lifecycle policy, in docs/architecture/KNOWLEDGE_LIFECYCLE_MODEL.md; change that section first.
+ARCHIVE_NAMESPACE_SEGMENTS = ("archive",)
+POLICY_REFERENCE = "docs/architecture/KNOWLEDGE_LIFECYCLE_MODEL.md"
 
 
 def lifecycle_of(content: str | None) -> str | None:
@@ -35,6 +40,15 @@ def lifecycle_of(content: str | None) -> str | None:
     comment = _COMMENT_RE.search(content or "")
     value = field.group(1) if field else (comment.group(1) if comment else None)
     return value.strip().upper() if value else None
+
+
+def archive_namespace(directory: str) -> str | None:
+    """The governed archive namespace that contains ``directory``, or None."""
+    parts = [] if directory == "(root)" else directory.split("/")
+    for index, part in enumerate(parts):
+        if part in ARCHIVE_NAMESPACE_SEGMENTS:
+            return "/".join(parts[: index + 1])
+    return None
 
 
 def corpus_fingerprint(pages: Iterable[dict[str, Any]]) -> str:
@@ -387,6 +401,7 @@ def build(
     due_cutoff = now + timedelta(days=30)
     directory_rows: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
+    exclusions: list[dict[str, Any]] = []
     for directory, members in directories.items():
         descendants = [
             page for page in active
@@ -446,6 +461,50 @@ def build(
                     f"{directory} contains {len(members)} direct pages; "
                     f"the review threshold is more than {DIRECT_PAGE_THRESHOLD}."
                 ),
+            })
+        # Database status stays authoritative: these pages are active and declare
+        # themselves archived. Only ARCHIVED counts; PAUSED and BACKLOG are open work.
+        # Pages directly in this directory only, so each page is reported exactly once.
+        declared_archived = sorted(
+            (page for page in members if page.get("lifecycle") == "ARCHIVED"),
+            key=lambda page: page["path"],
+        )
+        if declared_archived:
+            reasons.append({
+                "code": "LIFECYCLE_STATUS_MISMATCH",
+                "measured": len(declared_archived),
+                "threshold": 1,
+                "scored": False,
+                "explanation": (
+                    f"{len(declared_archived)} of the {len(members)} active page(s) directly "
+                    f"in {directory} declare lifecycle ARCHIVED but have status active. "
+                    "Status is authoritative. They are counted once, in the page counts; "
+                    "this reason adds nothing to the score."
+                ),
+                "direct_active_pages": len(members),
+                "declared_archived_active": len(declared_archived),
+                "other_direct_active_pages": len(members) - len(declared_archived),
+                "affected_paths": [page["path"] for page in declared_archived],
+                "resources": [
+                    {
+                        "resource_id": page.get("resource_id"),
+                        "path": page["path"],
+                        "revision": page.get("revision"),
+                        "declared_lifecycle": "ARCHIVED",
+                        "status": "active",
+                    }
+                    for page in declared_archived
+                ],
+                "remediation": {
+                    "decision": "contributor judgement; nothing is applied automatically",
+                    "outcomes": [
+                        {"when": "the page is retired", "operation": "ARCHIVE_PAGE"},
+                        {"when": "the page is retained and its declaration is wrong",
+                         "operation": "PATCH_TEXT or REPLACE_DOCUMENT"},
+                        {"when": "the page is misplaced", "operation": "MOVE_PAGE"},
+                    ],
+                    "policy": POLICY_REFERENCE,
+                },
             })
         if duplicate_here:
             affected = sorted({
@@ -521,20 +580,35 @@ def build(
                 ),
             })
         if not descendants and archived_descendants:
-            reasons.append({
-                "code": "ARCHIVED_ONLY_SECTION",
-                "measured": len(archived_descendants),
-                "threshold": 1,
-                "explanation": (
-                    f"{directory} contains {len(archived_descendants)} archived page(s) "
-                    "and no active pages."
-                ),
-            })
+            namespace = archive_namespace(directory)
+            if namespace is not None:
+                # A governed archive namespace behaving as designed: not a finding, but
+                # never hidden either.
+                exclusions.append({
+                    "code": "ARCHIVED_ONLY_SECTION",
+                    "path": directory,
+                    "basis": "ARCHIVE_NAMESPACE",
+                    "namespace": namespace,
+                    "archived_pages": len(archived_descendants),
+                    "policy": POLICY_REFERENCE,
+                })
+            else:
+                reasons.append({
+                    "code": "ARCHIVED_ONLY_SECTION",
+                    "measured": len(archived_descendants),
+                    "threshold": 1,
+                    "explanation": (
+                        f"{directory} contains {len(archived_descendants)} archived page(s) "
+                        "and no active pages."
+                    ),
+                })
         if reasons:
             affected_pages = sorted(
                 descendants or archived_descendants, key=lambda page: page["path"]
             )
-            score = sum(int(reason["measured"]) for reason in reasons)
+            # Diagnostic reasons (scored: false) never move severity: their pages are
+            # already inside the counts that do.
+            score = sum(int(reason["measured"]) for reason in reasons if reason.get("scored", True))
             candidates.append({
                 "candidate_id": hashlib.sha256(
                     f"{corpus_fingerprint(normalized)}:{directory}".encode()
@@ -557,6 +631,7 @@ def build(
             })
 
     directory_rows.sort(key=lambda row: row["path"])
+    exclusions.sort(key=lambda row: row["path"])
     candidates.sort(key=lambda row: (-row["score"], row["path"]))
 
     duplicate_titles = [
@@ -621,7 +696,8 @@ def build(
             }),
             "maintenance_policy": "shared-maintenance-policy-v1",
             "protected_surfaces": [],
-            "exclusions": [],
+            "exclusions": exclusions,
+            "archive_namespace_segments": list(ARCHIVE_NAMESPACE_SEGMENTS),
             "legacy_lifecycle_canonical": False,
         },
         "signals": {
