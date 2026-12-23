@@ -54,6 +54,7 @@ DENIED = [
     ("POST", "/api/v1/publication/retry"),
     ("POST", "/api/v1/model/entities"),
     ("POST", "/api/v1/reorganisation/plans"),
+    ("POST", f"/api/v1/reorganisation/plans/{ID}/abandon"),
     ("POST", "/api/v1/observations"),
     ("DELETE", f"/api/v1/changes/{ID}"),
 ]
