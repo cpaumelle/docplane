@@ -709,6 +709,52 @@ def validate_change(change_id: UUID | str, principal: Principal) -> dict[str, An
         return change_view(conn, str(change_id))
 
 
+_METADATA_FIELDS = ("path", "title", "nav_path", "nav_order", "status", "workspace_id", "publication_state",
+                    "knowledge_class", "owner_principal_id", "criticality", "metadata_review_required")
+
+
+def _content_sha256(page: dict[str, Any]) -> str:
+    return hashlib.sha256(page["content"].encode("utf-8")).hexdigest()
+
+
+def _page_evidence(previous: dict[str, Any] | None, candidate: dict[str, Any], *, revision_after: str,
+                   version_after: int, verification_after: str) -> dict[str, Any]:
+    """Before/after evidence for one page of a publication, for the receipt.
+
+    Additive and descriptive only: it records what this publication did to the page's
+    content and to its classification metadata. It never feeds the revision, version or
+    verification logic. Metadata fields are the ones the publication path can change;
+    verification_state is reported separately because publication derives it.
+    """
+    after_sha = _content_sha256(candidate)
+    entry: dict[str, Any] = {
+        "resource_id": str(candidate["resource_id"]),
+        "path_before": previous["path"] if previous else None,
+        "path_after": candidate["path"],
+        "created": previous is None,
+        "revision_before": previous["revision"] if previous else None,
+        "revision_after": revision_after,
+        "version_before": int(previous["version"]) if previous else None,
+        "version_after": version_after,
+        "metadata_version_before": int(previous["metadata_version"]) if previous else None,
+        "metadata_version_after": int(candidate["metadata_version"]),
+        "content_sha256_before": _content_sha256(previous) if previous else None,
+        "content_sha256_after": after_sha,
+        "verification_state_before": previous["verification_state"] if previous else None,
+        "verification_state_after": verification_after,
+    }
+    if previous is None:
+        entry["content_changed"] = True
+        entry["metadata_changed"] = True
+        entry["metadata_fields_changed"] = []
+    else:
+        changed = [name for name in _METADATA_FIELDS if str(previous.get(name)) != str(candidate.get(name))]
+        entry["content_changed"] = entry["content_sha256_before"] != after_sha
+        entry["metadata_changed"] = bool(changed) or int(candidate["metadata_version"]) != int(previous["metadata_version"])
+        entry["metadata_fields_changed"] = changed
+    return entry
+
+
 def _snapshot_page(cur, page: dict[str, Any], change_id: str) -> None:
     cur.execute(
         """
@@ -762,9 +808,12 @@ def publish_change(change_id: UUID | str, principal: Principal) -> dict[str, Any
 
         original = {page["resource_id"]: page for page in evaluation["original_pages"]}
         candidate = {page["resource_id"]: page for page in evaluation["pages"]}
+        page_evidence: list[dict[str, Any]] = []
         for resource_id in evaluation["touched"]:
             page = candidate[resource_id]
             if resource_id in evaluation["created"]:
+                page_evidence.append(_page_evidence(None, page, revision_after=page["revision"], version_after=1,
+                                                    verification_after=page["verification_state"]))
                 cur.execute(
                     """
                     INSERT INTO docs.pages
@@ -799,6 +848,9 @@ def publish_change(change_id: UUID | str, principal: Principal) -> dict[str, Any
                     (resource_id,),
                 )
             new_revision = str(uuid4())
+            page_evidence.append(_page_evidence(previous, page, revision_after=new_revision,
+                                                version_after=int(previous["version"]) + 1,
+                                                verification_after=page["verification_state"]))
             cur.execute(
                 """
                 UPDATE docs.pages
@@ -890,6 +942,10 @@ def publish_change(change_id: UUID | str, principal: Principal) -> dict[str, Any
             "review_required": False,
             "database_transaction": "COMMITTED",
             "generated_ownership": ownership_result,
+            # Additive (#59): receipts published before this key existed simply lack it.
+            "pages": sorted(page_evidence, key=lambda item: item["path_after"]),
+            "pages_content_changed": sum(1 for item in page_evidence if item["content_changed"]),
+            "pages_metadata_changed": sum(1 for item in page_evidence if item["metadata_changed"]),
         }
         cur.execute(
             """
