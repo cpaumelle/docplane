@@ -34,6 +34,8 @@ WORKFLOW = ROOT / ".github" / "workflows" / "fresh-instance.yml"
 PRUNED_DIRS = {
     ".git", ".github", "node_modules", "__pycache__", ".venv", "venv",
     ".pytest_cache", "site", "dist", "build", ".mypy_cache", ".ruff_cache",
+    # CI checks the previous commit out here for the rollback-isolation regression.
+    "previous-api",
 }
 
 # Test files deliberately NOT run by the required job. Each needs a reason.

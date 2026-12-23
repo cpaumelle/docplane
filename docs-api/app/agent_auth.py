@@ -1,7 +1,8 @@
 """Named-principal authentication for DocPlane.
 
 Every active principal is a contributor, optionally narrowed by a server-enforced
-scope (SCOPED_AUTOMATION, WORK_COLLABORATOR, SCOPED_CONTRIBUTOR). Workspaces classify state and never
+scope (SCOPED_AUTOMATION, WORK_COLLABORATOR, SCOPED_CONTRIBUTOR) or reduced to
+reads only (READ_ONLY). Workspaces classify state and never
 partition authoring rights. The bootstrap credential exists only to issue or
 revoke named principals.
 """
@@ -60,8 +61,12 @@ class Principal:
     write_scope: WriteScope | None = None
 
     @property
+    def read_only(self) -> bool:
+        return self.authorization_mode == "READ_ONLY"
+
+    @property
     def role(self) -> str:
-        return "CONTRIBUTOR"
+        return "READ_ONLY" if self.read_only else "CONTRIBUTOR"
 
 
 def hash_token(token: str) -> str:
@@ -71,6 +76,13 @@ def hash_token(token: str) -> str:
 def issue_token() -> tuple[str, str, str]:
     clear = "dp_" + secrets.token_urlsafe(36)
     return clear, hash_token(clear), clear[:12]
+
+
+# A READ_ONLY principal is live as 'ACTIVE_READ_ONLY', never 'ACTIVE' (migration 024
+# enforces this). An API that predates READ_ONLY authenticates only status 'ACTIVE' and
+# would treat the unknown mode as a full contributor, so after a rollback it reads every
+# read-only principal as inactive and refuses all of its tokens.
+ACTIVE_STATUSES = frozenset({"ACTIVE", "ACTIVE_READ_ONLY"})
 
 
 def _bearer_token(authorization: str | None) -> str:
@@ -143,7 +155,7 @@ def authenticate(authorization: str | None) -> Principal:
             headers={"WWW-Authenticate": "Bearer"},
         )
     principal_id, kind, display_name, token_id, expires_at, revoked_at, status, authorization_mode = row
-    if revoked_at is not None or status != "ACTIVE":
+    if revoked_at is not None or status not in ACTIVE_STATUSES:
         raise HTTPException(
             status_code=403,
             detail={"code": "AUTH_PRINCIPAL_INACTIVE", "message": "principal or token is inactive"},
@@ -234,6 +246,20 @@ def scoped_contributor_route_allowed(request: Request, scope: WriteScope) -> boo
     return False
 
 
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def require_authenticated(
+    authorization: str | None = Header(default=None, include_in_schema=False),
+    _credentials: HTTPAuthorizationCredentials | None = Security(_bearer),
+) -> Principal:
+    """Authenticate any valid token without applying a write-scope decision.
+
+    For the one route every credential may call on itself: revoking its own token.
+    """
+    return authenticate(authorization)
+
+
 def require_contributor(
     request: Request,
     authorization: str | None = Header(default=None, include_in_schema=False),
@@ -242,6 +268,10 @@ def require_contributor(
     # Parse the raw header ourselves to preserve DocPlane's precise error codes;
     # the Security dependency exists to publish the bearer contract in OpenAPI.
     principal = authenticate(authorization)
+    if principal.read_only and request.method.upper() not in _SAFE_METHODS:
+        # Deny by default. Every POST/PUT/PATCH/DELETE route in DocPlane records
+        # state (validation and analysis receipts included), so none is a "read".
+        raise HTTPException(status_code=403, detail={"code": "PRINCIPAL_READ_ONLY"})
     if principal.authorization_mode == 'WORK_COLLABORATOR':
         raise HTTPException(status_code=403, detail={'code': 'PRINCIPAL_WRITE_SCOPE_DENIED'})
     if principal.artifact_scopes is not None and not _scoped_write_route_allowed(request):

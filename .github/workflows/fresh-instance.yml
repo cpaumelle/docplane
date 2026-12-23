@@ -126,9 +126,22 @@ jobs:
           printf '%s\n' "$PLAN"
           grep -q 'Bitmap Index Scan' <<<"$PLAN"
           ! grep -q 'Seq Scan on pages' <<<"$PLAN"
+      - name: Check out the last pre-READ_ONLY API for the rollback-isolation regression
+        # Pinned to an immutable revision on purpose. READ_ONLY rollback protection is
+        # defined against the API that existed before READ_ONLY (it authenticates only
+        # status ACTIVE and has no read_only field). Using the pull request's base would
+        # silently change the fixture once READ_ONLY is on main, and the test would then
+        # expect 403/409 from an API that supports it. This SHA is the last main commit
+        # before the READ_ONLY migration; do not move it.
+        uses: actions/checkout@v4
+        with:
+          ref: 3ca23c7b5cbe6cb71947b306efd6c43f11ac71ec
+          path: previous-api
       - name: Compile and test
         env:
           PYTHONPATH: docs-api:dashboard
+          # The real previous docs-api, used to prove it cannot authenticate a READ_ONLY identity.
+          DOCPLANE_PREVIOUS_API_DIR: ${{ github.workspace }}/previous-api
         run: |
           python -m compileall -q docs-api dashboard mcp scripts/reconcile_generated_conditions.py
           # Every pytest root in the repository, named as directories rather

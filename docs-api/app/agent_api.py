@@ -14,6 +14,7 @@ import psycopg2.extras
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
 from app.agent_auth import (
+    ACTIVE_STATUSES,
     Principal,
     issue_token,
     require_bootstrap_token,
@@ -122,8 +123,8 @@ def discovery() -> dict[str, Any]:
 
 
 def _authorization_mode(principal: Principal) -> str:
-    if principal.authorization_mode == "SCOPED_CONTRIBUTOR":
-        return "SCOPED_CONTRIBUTOR"
+    if principal.authorization_mode in {"SCOPED_CONTRIBUTOR", "READ_ONLY"}:
+        return principal.authorization_mode
     return "SCOPED_AUTOMATION" if principal.artifact_scopes is not None else "CONTRIBUTOR"
 
 
@@ -146,7 +147,8 @@ def capabilities(principal: Principal = Depends(require_contributor)) -> dict[st
             "principal_id": principal.principal_id,
             "display_name": principal.display_name,
             "principal_kind": principal.principal_kind,
-            "role": "CONTRIBUTOR",
+            "role": principal.role,
+            "read_only": principal.read_only,
             "authorization_mode": _authorization_mode(principal),
             "write_scope": _write_scope_view(principal),
             "artifact_scopes": [
@@ -162,15 +164,16 @@ def capabilities(principal: Principal = Depends(require_contributor)) -> dict[st
         },
         "documents": {
             "read": True,
-            "author": True,
-            "publish": True,
+            "author": not principal.read_only,
+            "publish": not principal.read_only,
             "review_required": False,
             "exact_revision_required": True,
             "version_history": True,
-            "rollback": True,
+            "rollback": not principal.read_only,
         },
         "workspaces": {"authorization_boundary": False, "classification_boundary": True},
-        "events": {"append": True, "subscribe": True},
+        "events": {"append": not principal.read_only, "subscribe": True},
+        "credential": {"self_revoke": "/api/v1/auth/self-revoke"},
     }
 
 
@@ -180,9 +183,10 @@ def me(principal: Principal = Depends(require_contributor)) -> dict[str, Any]:
         "principal_id": principal.principal_id,
         "display_name": principal.display_name,
         "principal_kind": principal.principal_kind,
-        "role": "CONTRIBUTOR",
+        "role": principal.role,
+        "read_only": principal.read_only,
         "authorization_mode": _authorization_mode(principal),
-            "write_scope": _write_scope_view(principal),
+        "write_scope": _write_scope_view(principal),
         "artifact_scopes": [
             {
                 "artifact_key": scope.artifact_key,
@@ -234,6 +238,7 @@ def create_principal(
     bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
 ) -> PrincipalToken:
     require_bootstrap_token(bootstrap_token)
+    read_only = request.read_only
     clear, digest, prefix = issue_token()
     with get_conn() as conn:
         cur = conn.cursor()
@@ -241,13 +246,15 @@ def create_principal(
             """
             INSERT INTO docplane.principals
                 (principal_kind, display_name, status, metadata, authorization_mode)
-            VALUES (%s, %s, 'ACTIVE', %s, %s)
+            VALUES (%s, %s, %s, %s, %s)
             RETURNING principal_id
             """,
             (
-                request.principal_kind, request.display_name.strip(), _json(request.metadata),
+                request.principal_kind, request.display_name.strip(),
+                "ACTIVE_READ_ONLY" if read_only else "ACTIVE", _json(request.metadata),
                 "SCOPED_AUTOMATION" if request.artifact_scopes is not None
                 else "SCOPED_CONTRIBUTOR" if request.write_scope is not None
+                else "READ_ONLY" if read_only
                 else "CONTRIBUTOR",
             ),
         )
@@ -289,7 +296,7 @@ def create_principal(
                 principal_id,
                 digest,
                 prefix,
-                "DocPlane contributor token",
+                "DocPlane read-only token" if read_only else "DocPlane contributor token",
                 request.expires_at,
             ),
         )
@@ -298,6 +305,12 @@ def create_principal(
         principal_id=principal_id,
         display_name=request.display_name.strip(),
         principal_kind=request.principal_kind,
+        role="READ_ONLY" if read_only else "CONTRIBUTOR",
+        authorization_mode="READ_ONLY" if read_only else (
+            "SCOPED_AUTOMATION" if request.artifact_scopes is not None
+            else "SCOPED_CONTRIBUTOR" if request.write_scope is not None
+            else "CONTRIBUTOR"
+        ),
         token=clear,
         token_prefix=prefix,
         expires_at=request.expires_at,
@@ -418,11 +431,12 @@ def issue_principal_token(
         principal = cur.fetchone()
         if principal is None:
             raise HTTPException(status_code=404, detail={"code": "PRINCIPAL_NOT_FOUND"})
-        if principal[2] != "ACTIVE":
+        if principal[2] not in ACTIVE_STATUSES:
             raise HTTPException(status_code=409, detail={"code": "PRINCIPAL_NOT_ACTIVE", "status": principal[2]})
         expires_at = request.expires_at
         if principal[3] == "WORK_COLLABORATOR" and expires_at is None:
             expires_at = datetime.now(timezone.utc) + timedelta(days=90)
+        read_only = principal[3] == "READ_ONLY"
         clear, token_hash, prefix = issue_token()
         cur.execute(
             """
@@ -433,7 +447,7 @@ def issue_principal_token(
             """,
             (str(principal_id), token_hash, prefix, request.description, expires_at),
         )
-        metadata = {"principal_id": str(principal_id), **_token_metadata(cur.fetchone())}
+        metadata = {"principal_id": str(principal_id), "read_only": read_only, **_token_metadata(cur.fetchone())}
         append_event(
             conn,
             event_type="AUTH_PRINCIPAL_TOKEN_ISSUED",
