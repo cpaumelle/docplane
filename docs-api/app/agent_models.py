@@ -85,11 +85,12 @@ class PrincipalCreate(BaseModel):
     # Supplying a write scope makes the principal a SCOPED_CONTRIBUTOR.
     write_scope: PrincipalWriteScope | None = None
     # true makes the principal READ_ONLY. Omitted or false keeps the existing mode.
-    read_only: StrictBool | None = None
+    # Non-nullable: an explicit null is refused like any other non-boolean.
+    read_only: StrictBool = False
 
     @model_validator(mode="after")
     def scopes_require_automation(self):
-        if self.read_only is True and (self.write_scope is not None or self.artifact_scopes is not None):
+        if self.read_only and (self.write_scope is not None or self.artifact_scopes is not None):
             raise ValueError("read_only cannot be combined with write_scope or artifact_scopes")
         if self.write_scope is not None and self.artifact_scopes is not None:
             raise ValueError("write_scope and artifact_scopes are mutually exclusive")

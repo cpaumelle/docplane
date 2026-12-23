@@ -182,15 +182,33 @@ Omitting the field, or sending `false`, keeps the existing behaviour.
 
 ### Rolling back past READ_ONLY
 
-Migration `024` only widens the `authorization_mode` check, so a rollback restores the previous
-image and leaves the schema. Code from before this feature treats an unknown mode as a full
-contributor, which is the hazard described under [Rolling back the image](#rolling-back-the-image).
-READ_ONLY avoids it by construction: a read-only token is stored under a domain-separated digest
-(`sha256("docplane-read-only-credential-v1:" + token)`), and previous code looks tokens up by plain
-`sha256(token)`. It finds nothing and answers `401 AUTH_TOKEN_INVALID`, so no suspension step is
-needed. Current code also refuses a digest that disagrees with the principal's mode in either
-direction, so a read-only principal can never hold a token the previous code would accept. Every
-token issued for a `READ_ONLY` principal, by either route, uses the separated digest.
+Migration `024` only widens two `docplane.principals` checks, so a rollback restores the previous
+image and leaves the schema. Code from before this feature authenticates any token whose principal has
+status `ACTIVE` and treats an unknown `authorization_mode` as a **full contributor**, which is the hazard
+described under [Rolling back the image](#rolling-back-the-image). READ_ONLY closes it in the data:
+
+- A READ_ONLY principal is live as status `ACTIVE_READ_ONLY` and never `ACTIVE`. Both issuance routes
+  write it, and a database `CHECK` refuses any row that pairs `READ_ONLY` with `ACTIVE`, or
+  `ACTIVE_READ_ONLY` with another mode.
+- The previous code reads `ACTIVE_READ_ONLY` as inactive and answers `403 AUTH_PRINCIPAL_INACTIVE` for
+  every token of that principal, including one it mints itself (its bootstrap token route returns
+  `409 PRINCIPAL_NOT_ACTIVE`) or one planted with a plain digest.
+- The same `CHECK` stops the previous code's reactivation step (`SET status = 'ACTIVE'`) from
+  taking effect on a read-only principal. Do not drop the constraints when rolling back.
+
+No suspension step is needed, unlike scoped contributors. The regression runs the real previous docs-api
+against the migrated schema (`test_the_previous_api_cannot_authenticate_a_read_only_identity`, with
+`DOCPLANE_PREVIOUS_API_DIR` pointing at a checkout of the previous commit; CI does this). With the
+protection removed the same probe gets `200` and `201` from the previous API.
+
+Verify the prerequisite before and after a rollback:
+
+1. No read-only principal is `ACTIVE`: `SELECT count(*) FROM docplane.principals WHERE authorization_mode = 'READ_ONLY' AND status = 'ACTIVE';` must return `0`.
+2. The constraints are present: `SELECT conname FROM pg_constraint WHERE conrelid = 'docplane.principals'::regclass AND conname IN ('principals_status_check', 'principals_authorization_mode_check');` returns both.
+3. After restoring the previous image, a read-only token must be refused: `GET /api/v1/me` answers `403 AUTH_PRINCIPAL_INACTIVE`.
+
+To restore a suspended read-only principal after rolling forward, set it to `ACTIVE_READ_ONLY`; the
+constraint rejects `ACTIVE`.
 
 ### Rolling back the image
 

@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 from uuid import uuid4
 
 import pytest
@@ -23,7 +25,6 @@ os.environ.setdefault("DOCPLANE_BOOTSTRAP_TOKEN", "read-only-bootstrap")
 
 from fastapi.testclient import TestClient
 
-from app.agent_auth import hash_read_only_token, hash_token
 from app.application import app
 from app.db import get_conn
 
@@ -60,6 +61,13 @@ def _principal_count() -> int:
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT count(*) FROM docplane.principals")
+        return cur.fetchone()[0]
+
+
+def _token_count() -> int:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT count(*) FROM docplane.api_tokens")
         return cur.fetchone()[0]
 
 
@@ -116,6 +124,7 @@ def test_omitting_read_only_keeps_the_existing_contributor(env):
 @pytest.mark.parametrize("payload", [
     {"read_onyl": True},                         # typo: must not silently issue a contributor
     {"readonly": True},
+    {"read_only": None},                         # explicit null is refused, not read as false
     {"read_only": "true"},                       # strict boolean, no coercion
     {"read_only": 1},
     {"read_only": "yes"},
@@ -124,11 +133,11 @@ def test_omitting_read_only_keeps_the_existing_contributor(env):
      "artifact_scopes": [{"artifact_key": "a", "operation": "OBSERVE", "observation_kind": "FRESHNESS_CHECK"}]},
 ])
 def test_bootstrap_rejects_malformed_or_contradictory_read_only_requests(payload):
-    before = _principal_count()
+    before = (_principal_count(), _token_count())
     response = client.post("/api/v1/bootstrap/principals", headers=BOOTSTRAP, json={
         "display_name": "ro-bad", "principal_kind": "AGENT", **payload})
     assert response.status_code == 422, response.text
-    assert _principal_count() == before
+    assert (_principal_count(), _token_count()) == before
 
 
 def test_additional_token_for_a_read_only_principal_is_read_only(env):
@@ -172,10 +181,10 @@ def test_self_issued_read_only_token(private_fabric):
     {"read_only": None}, {"display_name": "x", "role": "READ_ONLY"}, {"write_scope": {"work_write": True}},
 ])
 def test_self_issue_rejects_unknown_fields_and_invalid_types(private_fabric, payload):
-    before = _principal_count()
+    before = (_principal_count(), _token_count())
     response = client.post("/api/v1/auth/self-issue", headers=FABRIC, json=payload)
     assert response.status_code == 422, response.text
-    assert _principal_count() == before, "a typo must never mint a contributor"
+    assert (_principal_count(), _token_count()) == before, "a typo must never mint a contributor"
 
 
 # ------------------------------------------------------- reads still work ---
@@ -291,7 +300,7 @@ def test_self_revoke_revokes_only_the_presented_token(env):
                            json={"token_id": other_id, "principal_id": other_principal["principal_id"]})
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["principal_status"] == "ACTIVE" and body["token_status"] == "REVOKED"
+    assert body["principal_status"] == "ACTIVE_READ_ONLY" and body["token_status"] == "REVOKED"
     assert body["principal_id"] == principal["principal_id"]
     assert principal["token"] not in json.dumps(body)
 
@@ -306,7 +315,7 @@ def test_self_revoke_revokes_only_the_presented_token(env):
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT status FROM docplane.principals WHERE principal_id = %s", (principal["principal_id"],))
-        assert cur.fetchone()[0] == "ACTIVE"
+        assert cur.fetchone()[0] == "ACTIVE_READ_ONLY"
         cur.execute("SELECT count(*) FROM docplane.api_tokens WHERE principal_id = %s AND revoked_at IS NULL",
                     (principal["principal_id"],))
         assert cur.fetchone()[0] == 1
@@ -327,7 +336,7 @@ def test_self_revoke_requires_a_valid_credential_and_is_audited_without_credenti
     text = rows[0][0]
     assert rows[0][1] == issued["principal_id"]
     assert issued["token"] not in text
-    assert hash_token(issued["token"]) not in text and hash_read_only_token(issued["token"]) not in text
+    assert hashlib.sha256(issued["token"].encode()).hexdigest() not in text
 
 
 def test_contributors_and_scoped_contributors_can_self_revoke_too():
@@ -339,56 +348,115 @@ def test_contributors_and_scoped_contributors_can_self_revoke_too():
 
 # ------------------------------------------------------------- rollback ---
 
-def test_read_only_credentials_are_unusable_by_an_api_that_predates_read_only(env):
-    """The previous API looked a token up by sha256(token) alone and treated any
-    unknown authorization_mode as a full contributor. Read-only digests are
-    domain-separated, so that lookup finds nothing and the credential is refused."""
+def test_a_read_only_principal_is_never_active_in_the_database(env):
+    """The previous API authenticates only status 'ACTIVE'. The schema guarantees a
+    READ_ONLY principal can never hold it, whoever writes the row."""
+    import psycopg2
+
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT count(*) FROM docplane.api_tokens WHERE token_hash = %s", (hash_token(env["ro"]["token"]),))
-        assert cur.fetchone()[0] == 0, "old-API lookup must not match a read-only token"
-        cur.execute("SELECT count(*) FROM docplane.api_tokens WHERE token_hash = %s",
-                    (hash_read_only_token(env["ro"]["token"]),))
-        assert cur.fetchone()[0] == 1
-        # and every token of every READ_ONLY principal is stored under the separated digest
-        cur.execute(
-            "SELECT count(*) FROM docplane.api_tokens t JOIN docplane.principals p USING (principal_id) "
-            "WHERE p.authorization_mode = 'READ_ONLY' AND t.token_hash ~ '^[0-9a-f]{64}$'")
-        total = cur.fetchone()[0]
-        assert total >= 1
+        cur.execute("SELECT status, authorization_mode FROM docplane.principals WHERE principal_id = %s",
+                    (env["ro"]["principal_id"],))
+        assert cur.fetchone() == ("ACTIVE_READ_ONLY", "READ_ONLY")
+        for statement, args in (
+            ("INSERT INTO docplane.principals (display_name, principal_kind, authorization_mode, status) "
+             "VALUES ('x', 'AGENT', 'READ_ONLY', 'ACTIVE')", ()),
+            # what an operator on the previous API would run to "reactivate" the principal
+            ("UPDATE docplane.principals SET status = 'ACTIVE' WHERE principal_id = %s", (env["ro"]["principal_id"],)),
+            ("INSERT INTO docplane.principals (display_name, principal_kind, authorization_mode, status) "
+             "VALUES ('x', 'AGENT', 'CONTRIBUTOR', 'ACTIVE_READ_ONLY')", ()),
+            ("INSERT INTO docplane.principals (display_name, principal_kind, authorization_mode, status) "
+             "VALUES ('x', 'AGENT', 'READ_ONLY', 'READ_ONLY')", ()),
+        ):
+            with pytest.raises(psycopg2.errors.CheckViolation):
+                cur.execute(statement, args)
+            conn.rollback()
+        # suspension and revocation of a read-only principal remain available
+        cur.execute("INSERT INTO docplane.principals (display_name, principal_kind, authorization_mode, status) "
+                    "VALUES ('susp', 'AGENT', 'READ_ONLY', 'SUSPENDED') RETURNING principal_id")
+        assert cur.fetchone() is not None
+        conn.rollback()
 
 
-def _plant(mode: str, digest_of) -> str:
-    token = "dp_planted_" + uuid4().hex
+def test_a_suspended_read_only_principal_is_refused_and_can_be_restored():
+    issued = _issue(read_only=True)
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("INSERT INTO docplane.principals (display_name, principal_kind, authorization_mode) "
-                    "VALUES (%s, 'AGENT', %s) RETURNING principal_id::text", ("planted-" + uuid4().hex[:6], mode))
-        principal_id = cur.fetchone()[0]
-        cur.execute("INSERT INTO docplane.api_tokens (principal_id, token_hash, token_prefix) VALUES (%s, %s, %s)",
-                    (principal_id, digest_of(token), token[:12]))
+        cur.execute("UPDATE docplane.principals SET status = 'SUSPENDED' WHERE principal_id = %s", (issued["principal_id"],))
         conn.commit()
-    return token
+    assert client.get("/api/v1/me", headers=_bearer(issued["token"])).status_code == 403
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("UPDATE docplane.principals SET status = 'ACTIVE_READ_ONLY' WHERE principal_id = %s", (issued["principal_id"],))
+        conn.commit()
+    assert client.get("/api/v1/me", headers=_bearer(issued["token"])).status_code == 200
 
 
-def test_a_digest_that_disagrees_with_the_principal_mode_is_never_accepted():
-    # READ_ONLY principal holding an ordinary digest (what an old API would accept as a contributor)
-    plain_on_read_only = _plant("READ_ONLY", hash_token)
-    assert client.get("/api/v1/me", headers=_bearer(plain_on_read_only)).status_code == 401
-    # a contributor holding a read-only digest is equally refused
-    ro_on_contributor = _plant("CONTRIBUTOR", hash_read_only_token)
-    assert client.get("/api/v1/me", headers=_bearer(ro_on_contributor)).status_code == 401
-    # the consistent pairings still authenticate
-    assert client.get("/api/v1/me", headers=_bearer(_plant("READ_ONLY", hash_read_only_token))).status_code == 200
-    assert client.get("/api/v1/me", headers=_bearer(_plant("CONTRIBUTOR", hash_token))).status_code == 200
+def test_bootstrap_read_only_flag_values():
+    assert _issue()["authorization_mode"] == "CONTRIBUTOR"                      # omitted
+    assert _issue(read_only=False)["authorization_mode"] == "CONTRIBUTOR"       # explicit false
+    assert _issue(read_only=True)["authorization_mode"] == "READ_ONLY"          # explicit true
+
+
+PREVIOUS = os.environ.get("DOCPLANE_PREVIOUS_API_DIR")
+
+_PREVIOUS_PROBE = r"""
+import json, os, sys
+os.environ.setdefault("DOCPLANE_EVENT_CURSOR_SECRET", "previous-api-cursor-secret-0123456789")
+from fastapi.testclient import TestClient
+from app.application import app
+c = TestClient(app)
+cfg = json.loads(sys.argv[1])
+def hdr(t): return {"Authorization": "Bearer " + t}
+out = {}
+for name, token in cfg["tokens"].items():
+    me = c.get("/api/v1/me", headers=hdr(token))
+    wr = c.post("/api/v1/changes", headers={**hdr(token), "Idempotency-Key": name + "-k"},
+                json={"title": "t", "purpose": "p"})
+    out[name] = [me.status_code, wr.status_code]
+issue = c.post("/api/v1/bootstrap/principals/%s/tokens" % cfg["ro_principal"],
+               headers={"X-DocPlane-Bootstrap-Token": cfg["bootstrap"], "Idempotency-Key": "prev-issue-1"},
+               json={"description": "issued by the previous API"})
+out["previous_bootstrap_token_issue"] = [issue.status_code, (issue.json().get("detail") or {}).get("code")]
+print(json.dumps(out))
+"""
+
+
+@pytest.mark.skipif(not PREVIOUS, reason="set DOCPLANE_PREVIOUS_API_DIR to a checkout of the previous API (CI does)")
+def test_the_previous_api_cannot_authenticate_a_read_only_identity(env):
+    """Run the REAL previous docs-api, from a checkout that predates READ_ONLY, against
+    this migrated database. Whatever token a READ_ONLY principal holds, including one
+    the previous code itself would accept by digest, the previous code refuses it."""
+    ro = _issue(read_only=True)
+    # worst case: a token the previous API would accept on digest alone (plain sha256)
+    planted = "dp_previous_api_probe_" + uuid4().hex
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("INSERT INTO docplane.api_tokens (principal_id, token_hash, token_prefix) VALUES (%s, %s, %s)",
+                    (ro["principal_id"], hashlib.sha256(planted.encode()).hexdigest(), planted[:12]))
+        conn.commit()
+    cfg = {"bootstrap": os.environ["DOCPLANE_BOOTSTRAP_TOKEN"], "ro_principal": ro["principal_id"],
+           "tokens": {"read_only": ro["token"], "planted_plain_digest": planted,
+                      "contributor_control": env["contributor"]["token"]}}
+    probe = subprocess.run(
+        [sys.executable, "-c", _PREVIOUS_PROBE, json.dumps(cfg)],
+        cwd=PREVIOUS, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONPATH": os.path.join(PREVIOUS, "docs-api") + os.pathsep + os.path.join(PREVIOUS, "dashboard")
+             + os.pathsep + PREVIOUS})
+    assert probe.returncode == 0, probe.stderr[-2000:]
+    out = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert out["contributor_control"] == [200, 201], "the previous API itself must be working"
+    assert out["read_only"] == [403, 403]
+    assert out["planted_plain_digest"] == [403, 403]
+    assert out["previous_bootstrap_token_issue"] == [409, "PRINCIPAL_NOT_ACTIVE"]
 
 
 def test_migration_admits_read_only_and_still_rejects_unknown_modes():
     import psycopg2
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("INSERT INTO docplane.principals (display_name, principal_kind, authorization_mode) "
-                    "VALUES ('mig-ro', 'HUMAN', 'READ_ONLY') RETURNING principal_id")
+        cur.execute("INSERT INTO docplane.principals (display_name, principal_kind, authorization_mode, status) "
+                    "VALUES ('mig-ro', 'HUMAN', 'READ_ONLY', 'ACTIVE_READ_ONLY') RETURNING principal_id")
         assert cur.fetchone() is not None
         conn.commit()
         with pytest.raises(psycopg2.errors.CheckViolation):

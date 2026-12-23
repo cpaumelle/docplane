@@ -14,6 +14,7 @@ import psycopg2.extras
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
 from app.agent_auth import (
+    ACTIVE_STATUSES,
     Principal,
     issue_token,
     require_bootstrap_token,
@@ -237,19 +238,20 @@ def create_principal(
     bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
 ) -> PrincipalToken:
     require_bootstrap_token(bootstrap_token)
-    read_only = request.read_only is True
-    clear, digest, prefix = issue_token(read_only=read_only)
+    read_only = request.read_only
+    clear, digest, prefix = issue_token()
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
             """
             INSERT INTO docplane.principals
                 (principal_kind, display_name, status, metadata, authorization_mode)
-            VALUES (%s, %s, 'ACTIVE', %s, %s)
+            VALUES (%s, %s, %s, %s, %s)
             RETURNING principal_id
             """,
             (
-                request.principal_kind, request.display_name.strip(), _json(request.metadata),
+                request.principal_kind, request.display_name.strip(),
+                "ACTIVE_READ_ONLY" if read_only else "ACTIVE", _json(request.metadata),
                 "SCOPED_AUTOMATION" if request.artifact_scopes is not None
                 else "SCOPED_CONTRIBUTOR" if request.write_scope is not None
                 else "READ_ONLY" if read_only
@@ -429,13 +431,13 @@ def issue_principal_token(
         principal = cur.fetchone()
         if principal is None:
             raise HTTPException(status_code=404, detail={"code": "PRINCIPAL_NOT_FOUND"})
-        if principal[2] != "ACTIVE":
+        if principal[2] not in ACTIVE_STATUSES:
             raise HTTPException(status_code=409, detail={"code": "PRINCIPAL_NOT_ACTIVE", "status": principal[2]})
         expires_at = request.expires_at
         if principal[3] == "WORK_COLLABORATOR" and expires_at is None:
             expires_at = datetime.now(timezone.utc) + timedelta(days=90)
         read_only = principal[3] == "READ_ONLY"
-        clear, token_hash, prefix = issue_token(read_only=read_only)
+        clear, token_hash, prefix = issue_token()
         cur.execute(
             """
             INSERT INTO docplane.api_tokens

@@ -164,7 +164,7 @@ def self_issue_agent_token(
 
     evidence = _request_evidence(request, admitted_source)
     read_only = body is not None and body.read_only
-    clear, digest, prefix = issue_token(read_only=read_only)
+    clear, digest, prefix = issue_token()
     display_name = body.display_name.strip() if body is not None and body.display_name else f"fabric-agent-{prefix[-6:]}"
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=policy.self_issue_ttl_seconds)
     metadata: dict[str, Any] = {"access_profile":policy.profile,"issuance_mode":_SELF_ISSUE_MODE,**evidence}
@@ -183,7 +183,7 @@ def self_issue_agent_token(
             source_limit=policy.source_limit_per_hour,
             global_limit=policy.global_limit_per_hour,
         )
-        cur.execute("""INSERT INTO docplane.principals (principal_kind, display_name, status, metadata, authorization_mode) VALUES ('AGENT', %s, 'ACTIVE', %s, %s) RETURNING principal_id::text""", (display_name, _json(metadata), "READ_ONLY" if read_only else "CONTRIBUTOR"))
+        cur.execute("""INSERT INTO docplane.principals (principal_kind, display_name, status, metadata, authorization_mode) VALUES ('AGENT', %s, %s, %s, %s) RETURNING principal_id::text""", (display_name, "ACTIVE_READ_ONLY" if read_only else "ACTIVE", _json(metadata), "READ_ONLY" if read_only else "CONTRIBUTOR"))
         principal_id = cur.fetchone()[0]
         cur.execute("""INSERT INTO docplane.api_tokens (principal_id, token_hash, token_prefix, description, expires_at) VALUES (%s, %s, %s, %s, %s) RETURNING token_id::text""", (principal_id,digest,prefix,"Private-fabric self-issued AGENT read-only token" if read_only else "Private-fabric self-issued AGENT contributor token",expires_at))
         token_id = cur.fetchone()[0]
@@ -245,6 +245,6 @@ def self_revoke_token(principal: Principal = Depends(require_authenticated)) -> 
         "token_prefix": prefix,
         "revoked_at": revoked_at,
         "token_status": "REVOKED",
-        "principal_status": "ACTIVE",
+        "principal_status": "ACTIVE_READ_ONLY" if principal.read_only else "ACTIVE",
         "other_tokens_unaffected": True,
     }

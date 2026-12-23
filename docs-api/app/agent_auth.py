@@ -73,21 +73,16 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-# Read-only credentials are stored under a domain-separated digest. An API that
-# predates READ_ONLY hashes a presented token without the prefix, so it can never
-# match one: a rollback fails closed (the token is refused) instead of treating
-# the unknown authorization_mode as a full contributor.
-_READ_ONLY_DIGEST_DOMAIN = "docplane-read-only-credential-v1:"
-
-
-def hash_read_only_token(token: str) -> str:
-    return hashlib.sha256((_READ_ONLY_DIGEST_DOMAIN + token).encode("utf-8")).hexdigest()
-
-
-def issue_token(*, read_only: bool = False) -> tuple[str, str, str]:
+def issue_token() -> tuple[str, str, str]:
     clear = "dp_" + secrets.token_urlsafe(36)
-    digest = hash_read_only_token(clear) if read_only else hash_token(clear)
-    return clear, digest, clear[:12]
+    return clear, hash_token(clear), clear[:12]
+
+
+# A READ_ONLY principal is live as 'ACTIVE_READ_ONLY', never 'ACTIVE' (migration 024
+# enforces this). An API that predates READ_ONLY authenticates only status 'ACTIVE' and
+# would treat the unknown mode as a full contributor, so after a rollback it reads every
+# read-only principal as inactive and refuses all of its tokens.
+ACTIVE_STATUSES = frozenset({"ACTIVE", "ACTIVE_READ_ONLY"})
 
 
 def _bearer_token(authorization: str | None) -> str:
@@ -108,21 +103,19 @@ def _bearer_token(authorization: str | None) -> str:
 
 
 def authenticate(authorization: str | None) -> Principal:
-    presented = _bearer_token(authorization)
-    digest = hash_token(presented)
-    read_only_digest = hash_read_only_token(presented)
+    digest = hash_token(_bearer_token(authorization))
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
             """
             SELECT p.principal_id::text, p.principal_kind, p.display_name,
                    t.token_id::text, t.expires_at, t.revoked_at, p.status,
-                   p.authorization_mode, t.token_hash
+                   p.authorization_mode
               FROM docplane.api_tokens t
               JOIN docplane.principals p ON p.principal_id = t.principal_id
-             WHERE t.token_hash IN (%s, %s)
+             WHERE t.token_hash = %s
             """,
-            (digest, read_only_digest),
+            (digest,),
         )
         row = cur.fetchone()
         if row is not None:
@@ -161,16 +154,8 @@ def authenticate(authorization: str | None) -> Principal:
             detail={"code": "AUTH_TOKEN_INVALID", "message": "bearer token is invalid"},
             headers={"WWW-Authenticate": "Bearer"},
         )
-    principal_id, kind, display_name, token_id, expires_at, revoked_at, status, authorization_mode, stored_digest = row
-    # A token's digest kind must agree with its principal's mode. A READ_ONLY
-    # principal holding an ordinary digest (or the reverse) is never accepted.
-    if (stored_digest == read_only_digest) != (authorization_mode == "READ_ONLY"):
-        raise HTTPException(
-            status_code=401,
-            detail={"code": "AUTH_TOKEN_INVALID", "message": "bearer token is invalid"},
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    if revoked_at is not None or status != "ACTIVE":
+    principal_id, kind, display_name, token_id, expires_at, revoked_at, status, authorization_mode = row
+    if revoked_at is not None or status not in ACTIVE_STATUSES:
         raise HTTPException(
             status_code=403,
             detail={"code": "AUTH_PRINCIPAL_INACTIVE", "message": "principal or token is inactive"},
