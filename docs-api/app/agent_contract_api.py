@@ -55,6 +55,18 @@ ERROR_CATALOG: dict[str, dict[str, str]] = {
         "message": "The bearer token has expired.",
         "remedy": "Acquire a new time-bounded token using the discovery contract.",
     },
+    "BOOTSTRAP_TOKEN_REQUIRED": {
+        "message": "The operator bootstrap token header was not sent. Bootstrap operations use X-DocPlane-Bootstrap-Token, not a bearer credential.",
+        "remedy": "Operators send the bootstrap token in the X-DocPlane-Bootstrap-Token header (OpenAPI security scheme DocPlaneBootstrapToken). Contributors cannot use these operations.",
+    },
+    "BOOTSTRAP_TOKEN_INVALID": {
+        "message": "The operator bootstrap token was sent but is not valid.",
+        "remedy": "Check the operator bootstrap token. Do not retry in a loop.",
+    },
+    "BOOTSTRAP_DISABLED": {
+        "message": "Bootstrap administration is not configured on this deployment (HTTP 503).",
+        "remedy": "An operator must configure the bootstrap token before these operations can be used.",
+    },
     "SELF_ISSUE_DISABLED": {
         "message": "Self-service credential issuance is disabled for this deployment.",
         "remedy": "Follow the managed token-acquisition procedure in the discovery contract.",
@@ -261,6 +273,7 @@ def _token_acquisition_document() -> dict[str, Any]:
         "credentials_returned_by_discovery": False,
         "request": ["display_name", "principal_kind", "requested_expiry"],
         "procedure": "Ask a DocPlane operator to issue a named contributor token. The bootstrap credential remains operator-only and is never exposed over discovery.",
+        "bootstrap_authentication": "Operator bootstrap operations declare the OpenAPI security scheme DocPlaneBootstrapToken (header X-DocPlane-Bootstrap-Token). A missing header returns 403 BOOTSTRAP_TOKEN_REQUIRED, an invalid one 403 BOOTSTRAP_TOKEN_INVALID.",
         "operator_helper": "scripts/bootstrap-contributor.sh",
         "agent_default_expiry": "24h when the helper is used without an explicit expiry",
     }

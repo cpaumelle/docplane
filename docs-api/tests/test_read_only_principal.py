@@ -213,7 +213,8 @@ def _routes(methods: set[str]):
     for path, operations in sorted(schema["paths"].items()):
         for method, operation in sorted(operations.items()):
             if method.upper() in methods:
-                yield method.upper(), path, bool(operation.get("security"))
+                # operator-bootstrap operations declare their own scheme, not the bearer one
+                yield method.upper(), path, any(set(req) - {"DocPlaneBootstrapToken"} for req in operation.get("security", []))
 
 
 def test_every_mutating_route_refuses_a_read_only_credential_without_state_change(env):
@@ -234,6 +235,10 @@ def test_every_mutating_route_refuses_a_read_only_credential_without_state_chang
         code = detail.get("code") if isinstance(detail, dict) else None
         if bearer_gated:
             if (response.status_code, code) != (403, "PRINCIPAL_READ_ONLY"):
+                problems.append((method, path, response.status_code, code))
+        elif "/bootstrap/" in path:
+            # a bearer credential, read-only or not, is not the bootstrap token
+            if (response.status_code, code) != (403, "BOOTSTRAP_TOKEN_REQUIRED"):
                 problems.append((method, path, response.status_code, code))
         elif response.status_code not in {401, 403, 404, 422}:
             problems.append((method, path, response.status_code, code))

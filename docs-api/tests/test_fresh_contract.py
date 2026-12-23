@@ -54,9 +54,12 @@ def test_bootstrap_token_rotation_contract_is_operator_only_and_one_time():
     issue = schema["paths"]["/api/v1/bootstrap/principals/{principal_id}/tokens"]["post"]
     listing = schema["paths"]["/api/v1/bootstrap/principals/{principal_id}/tokens"]["get"]
     revoke = schema["paths"]["/api/v1/bootstrap/principals/{principal_id}/tokens/{token_id}/revoke"]["post"]
-    assert not issue.get("security") and not listing.get("security") and not revoke.get("security")
     for operation in (issue, listing, revoke):
-        assert any(item["name"] == "X-DocPlane-Bootstrap-Token" for item in operation["parameters"])
+        # the bootstrap token is a declared security scheme, not an ordinary header parameter
+        assert operation["security"] == [{"DocPlaneBootstrapToken": []}]
+        assert all(item["name"] != "X-DocPlane-Bootstrap-Token" for item in operation["parameters"])
+    assert schema["components"]["securitySchemes"]["DocPlaneBootstrapToken"]["in"] == "header"
+    assert schema["components"]["securitySchemes"]["DocPlaneBootstrapToken"]["name"] == "X-DocPlane-Bootstrap-Token"
     for operation in (issue, revoke):
         header = next(item for item in operation["parameters"] if item["name"] == "Idempotency-Key")
         assert header["required"] is True

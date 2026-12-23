@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import Header, HTTPException, Request, Security
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from app.db import get_conn
 
@@ -286,6 +286,19 @@ def require_contributor(
     return principal
 
 
+BOOTSTRAP_HEADER = "X-DocPlane-Bootstrap-Token"
+
+# One shared OpenAPI security scheme for every operator-bootstrap operation. auto_error is
+# off so this module keeps the responses callers already receive (HTTP 403, a coded body)
+# instead of the generic 403 the framework would produce.
+bootstrap_scheme = APIKeyHeader(
+    name=BOOTSTRAP_HEADER,
+    scheme_name="DocPlaneBootstrapToken",
+    description="Operator bootstrap token (DOCPLANE_BOOTSTRAP_TOKEN). Not a contributor bearer credential.",
+    auto_error=False,
+)
+
+
 def require_bootstrap_token(value: str | None) -> None:
     configured = os.environ.get("DOCPLANE_BOOTSTRAP_TOKEN", "")
     if not configured:
@@ -293,8 +306,22 @@ def require_bootstrap_token(value: str | None) -> None:
             status_code=503,
             detail={"code": "BOOTSTRAP_DISABLED", "message": "bootstrap administration is disabled"},
         )
-    if not value or not hmac.compare_digest(value, configured):
+    if not value:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "BOOTSTRAP_TOKEN_REQUIRED",
+                "message": f"the {BOOTSTRAP_HEADER} header is required",
+                "remedy": f"Send the operator bootstrap token in the {BOOTSTRAP_HEADER} header.",
+            },
+        )
+    if not hmac.compare_digest(value, configured):
         raise HTTPException(
             status_code=403,
             detail={"code": "BOOTSTRAP_TOKEN_INVALID", "message": "bootstrap token is invalid"},
         )
+
+
+def require_bootstrap(value: str | None = Security(bootstrap_scheme)) -> None:
+    """FastAPI dependency shared by every bootstrap operation."""
+    require_bootstrap_token(value)
