@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from app import generator
 from app.agent_auth import Principal
 from app.agent_models import TextPatchEdit
+from app.archive_safety import archive_errors, archive_impact
 from app.artifact_ownership import handoff_targets, load_artifact, reconcile_targets
 from app.model_models import GeneratedOwnershipPlan
 from app.db import get_conn
@@ -614,6 +615,11 @@ def evaluate_change(conn, change: dict[str, Any], operations: list[dict[str, Any
                 "(REMOVE_REDIRECT) or move/rename the active page before publishing."
             ),
         })
+    # Archival safety (#112): judged on the final candidate corpus, only for pages this change archives.
+    impact = archive_impact(original_pages, pages, redirects)
+    errors.extend(archive_errors(impact))
+    for covered in impact["redirect_covered_references"]:
+        warnings.append({"code": "ARCHIVE_REFERENCE_VIA_REDIRECT", **covered})
     redirect_targets = active_path_set
     for source, target in redirects.items():
         if source == target:
@@ -657,6 +663,7 @@ def evaluate_change(conn, change: dict[str, Any], operations: list[dict[str, Any
         "original_redirects": original_redirects,
         "sections": sections,
         "original_sections": original_sections,
+        "archive_impact": impact,
         "touched": sorted(touched),
         "created": sorted(created),
         "validated_at": datetime.now(timezone.utc).isoformat(),
@@ -676,6 +683,7 @@ def validate_change(change_id: UUID | str, principal: Principal) -> dict[str, An
         preview = {
             "candidate_identity": evaluation["candidate_identity"],
             "operations": evaluation["operations"],
+            "archive_impact": evaluation["archive_impact"],
             "publication": {"supported": evaluation["passed"], "review_required": False},
         }
         cur = conn.cursor()
@@ -742,6 +750,8 @@ def _page_evidence(previous: dict[str, Any] | None, candidate: dict[str, Any], *
         "content_sha256_after": after_sha,
         "verification_state_before": previous["verification_state"] if previous else None,
         "verification_state_after": verification_after,
+        "status_before": previous["status"] if previous else None,
+        "status_after": candidate["status"],
     }
     if previous is None:
         entry["content_changed"] = True
@@ -946,6 +956,8 @@ def publish_change(change_id: UUID | str, principal: Principal) -> dict[str, Any
             "pages": sorted(page_evidence, key=lambda item: item["path_after"]),
             "pages_content_changed": sum(1 for item in page_evidence if item["content_changed"]),
             "pages_metadata_changed": sum(1 for item in page_evidence if item["metadata_changed"]),
+            # Additive (#112): status transitions and what archival left behind; absent in older receipts.
+            "archive_impact": evaluation["archive_impact"],
         }
         cur.execute(
             """
