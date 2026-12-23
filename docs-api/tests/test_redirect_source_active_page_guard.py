@@ -298,3 +298,140 @@ def test_a_redirect_from_an_archived_page_path_still_validates():
     summary = _validate(change_id)
     assert summary["passed"] is True, summary["errors"]
     assert "REDIRECT_SOURCE_IS_ACTIVE_PAGE" not in _error_codes(summary)
+
+
+# --------------------------------------------------------------------------
+# Redirect graph invariant (#63): source and target sets are disjoint.
+#
+# Two independent checks combine to make chains and cycles unrepresentable:
+#   1. ADD_REDIRECT / the corpus backstop reject a source that is an ACTIVE page
+#      (REDIRECT_SOURCE_IS_ACTIVE_PAGE);
+#   2. the post-pass requires every target to be an ACTIVE page
+#      (REDIRECT_TARGET_MISSING) and flags source == target (REDIRECT_SELF_LOOP).
+# A source is therefore never active and a target is always active, so no target
+# can be another redirect's source. These tests drive the real validator with
+# synthetic pages and assert exact codes, fail-closed publication and the
+# structural property itself.
+# --------------------------------------------------------------------------
+
+def _assert_rejected_closed(change_id: str, expected_codes: set[str], source_paths: list[str]) -> None:
+    summary = _validate(change_id)
+    assert summary["passed"] is False
+    assert _error_codes(summary) == expected_codes, summary["errors"]
+    rejected = _publish(change_id)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "CHANGE_VALIDATION_FAILED"
+    for source in source_paths:
+        assert _redirect_exists(source) is False
+
+
+def test_63_case_1_source_is_an_active_page():
+    source = _seed_page(f"reference/g63-active-src-{RUN}.md")
+    target = _seed_page(f"reference/g63-active-dst-{RUN}.md")
+    change_id = _create_change()
+    _add_op(change_id, {
+        "operation_type": "ADD_REDIRECT",
+        "payload": {"from_path": source["path"], "to_path": target["path"]},
+    })
+    _assert_rejected_closed(change_id, {"REDIRECT_SOURCE_IS_ACTIVE_PAGE"}, [source["path"]])
+
+
+def test_63_case_2_target_is_absent():
+    missing_source = f"reference/g63-absent-src-{RUN}.md"
+    missing_target = f"reference/g63-absent-dst-{RUN}.md"
+    change_id = _create_change()
+    _add_op(change_id, {
+        "operation_type": "ADD_REDIRECT",
+        "payload": {"from_path": missing_source, "to_path": missing_target},
+    })
+    _assert_rejected_closed(change_id, {"REDIRECT_TARGET_MISSING"}, [missing_source])
+
+
+def test_63_case_3_self_loop_on_a_non_active_path_reports_both_codes():
+    """REDIRECT_SELF_LOOP cannot fire alone: source == target is either an active
+    page (rejected earlier as a source) or non-active (then it also fails the
+    active-target rule). The defensive check is live, always paired with
+    REDIRECT_TARGET_MISSING."""
+    archived = _seed_page(f"reference/g63-loop-{RUN}.md", status="archived")
+    change_id = _create_change()
+    _add_op(change_id, {
+        "operation_type": "ADD_REDIRECT",
+        "payload": {"from_path": archived["path"], "to_path": archived["path"]},
+    })
+    _assert_rejected_closed(
+        change_id, {"REDIRECT_SELF_LOOP", "REDIRECT_TARGET_MISSING"}, [archived["path"]]
+    )
+
+
+def test_63_case_3b_self_loop_on_an_active_page_is_refused_as_an_active_source():
+    active = _seed_page(f"reference/g63-loop-active-{RUN}.md")
+    change_id = _create_change()
+    _add_op(change_id, {
+        "operation_type": "ADD_REDIRECT",
+        "payload": {"from_path": active["path"], "to_path": active["path"]},
+    })
+    summary = _validate(change_id)
+    assert summary["passed"] is False
+    assert "REDIRECT_SOURCE_IS_ACTIVE_PAGE" in _error_codes(summary)
+    assert "REDIRECT_SELF_LOOP" not in _error_codes(summary)
+
+
+def test_63_case_4_target_is_an_archived_page():
+    archived_target = _seed_page(f"reference/g63-arch-dst-{RUN}.md", status="archived")
+    missing_source = f"reference/g63-arch-src-{RUN}.md"
+    change_id = _create_change()
+    _add_op(change_id, {
+        "operation_type": "ADD_REDIRECT",
+        "payload": {"from_path": missing_source, "to_path": archived_target["path"]},
+    })
+    _assert_rejected_closed(change_id, {"REDIRECT_TARGET_MISSING"}, [missing_source])
+
+
+def test_63_a_redirect_chain_cannot_be_expressed():
+    """old -> middle -> final, where middle is an archived path: the second hop
+    needs middle as a source (fine, it is not active) but the first hop needs
+    middle as a target, which must be active. No ordering of the two passes."""
+    final = _seed_page(f"reference/g63-chain-final-{RUN}.md")
+    middle = _seed_page(f"reference/g63-chain-middle-{RUN}.md", status="archived")
+    old = f"reference/g63-chain-old-{RUN}.md"
+    change_id = _create_change()
+    _add_op(change_id, {
+        "operation_type": "ADD_REDIRECT",
+        "payload": {"from_path": old, "to_path": middle["path"]},
+        "sequence": 0,
+    })
+    _add_op(change_id, {
+        "operation_type": "ADD_REDIRECT",
+        "payload": {"from_path": middle["path"], "to_path": final["path"]},
+        "sequence": 1,
+    })
+    summary = _validate(change_id)
+    assert summary["passed"] is False
+    assert "REDIRECT_TARGET_MISSING" in _error_codes(summary)
+
+
+def test_63_accepted_redirect_graph_has_disjoint_source_and_target_sets():
+    live_a = _seed_page(f"reference/g63-ok-a-{RUN}.md")
+    live_b = _seed_page(f"reference/g63-ok-b-{RUN}.md")
+    archived = _seed_page(f"reference/g63-ok-arch-{RUN}.md", status="archived")
+    redirects = {
+        archived["path"]: live_a["path"],
+        f"reference/g63-ok-gone1-{RUN}.md": live_a["path"],
+        f"reference/g63-ok-gone2-{RUN}.md": live_b["path"],
+    }
+    change_id = _create_change()
+    for sequence, (source, target) in enumerate(redirects.items()):
+        _add_op(change_id, {
+            "operation_type": "ADD_REDIRECT",
+            "payload": {"from_path": source, "to_path": target},
+            "sequence": sequence,
+        })
+    summary = _validate(change_id)
+    assert summary["passed"] is True, summary["errors"]
+
+    sources, targets = set(redirects), set(redirects.values())
+    assert sources and targets
+    assert sources.isdisjoint(targets)
+    active_paths = {live_a["path"], live_b["path"]}
+    assert targets <= active_paths
+    assert sources.isdisjoint(active_paths)
