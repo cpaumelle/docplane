@@ -6,6 +6,8 @@ is implemented separately so it cannot become a second content-write authority.
 """
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 from typing import Any
@@ -356,6 +358,8 @@ def discovery() -> dict[str, Any]:
         "result_counts": {
             "count": "number of records returned in this response",
             "total": "total records matching the filters before limit",
+            "truncated": "true when more records follow this page; pass next_cursor with the same filters to continue",
+            "next_cursor": "opaque keyset cursor, null on the last page (GET /api/v1/pages and /api/v1/redirects)",
         },
         "errors": _error_catalog_document(),
         "legacy": {
@@ -381,16 +385,60 @@ def _page_filters(status: str, path: str | None, workspace_key: str | None) -> t
     return where, params
 
 
+PAGINATION = "keyset-v1"
+
+
+def _encode_cursor(kind: str, filters: dict[str, Any], after: str) -> str:
+    payload = {"v": 1, "kind": kind, "filters": filters, "after": after}
+    return base64.urlsafe_b64encode(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).decode("ascii")
+
+
+def _decode_cursor(cursor: str | None, kind: str, filters: dict[str, Any]) -> str | None:
+    """Return the keyset position, or None when no cursor was sent.
+
+    The cursor carries the filters it was issued under. A continuation must repeat them
+    unchanged; a different filter would otherwise silently splice two result sets.
+    """
+    if not isinstance(cursor, str):
+        # None, or the unresolved Query() default when the handler is called directly
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
+        if (not isinstance(payload, dict) or payload.get("v") != 1 or payload.get("kind") != kind
+                or not isinstance(payload.get("after"), str) or not isinstance(payload.get("filters"), dict)):
+            raise ValueError
+    except Exception:
+        raise HTTPException(status_code=422, detail={
+            "code": "PAGINATION_CURSOR_INVALID",
+            "message": "cursor is not a cursor issued by this endpoint",
+            "remedy": "Restart the listing without a cursor.",
+        }) from None
+    if payload["filters"] != filters:
+        raise HTTPException(status_code=422, detail={
+            "code": "PAGINATION_CURSOR_FILTER_MISMATCH",
+            "message": "the filters differ from the ones the cursor was issued under",
+            "remedy": "Repeat the original filters unchanged with next_cursor, or restart without a cursor.",
+        })
+    return payload["after"]
+
+
 @router.get("/api/v1/pages")
 def list_pages(
     status: str = Query(default="active", pattern="^(active|archived|all)$"),
     path: str | None = Query(default=None),
     workspace_key: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
+    cursor: str | None = Query(default=None, max_length=2048, description="next_cursor from the previous page; repeat the same filters"),
     principal: Principal = Depends(require_contributor),
 ) -> dict[str, Any]:
     del principal
+    filters = {"status": status, "path": path, "workspace_key": workspace_key}
+    after = _decode_cursor(cursor, "pages", filters)
     where, filter_params = _page_filters(status, path, workspace_key)
+    page_where, page_params = where, list(filter_params)
+    if after is not None:
+        page_where += (" AND " if page_where else " WHERE ") + "p.path > %s"
+        page_params.append(after)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -399,12 +447,15 @@ def list_pages(
         )
         total = int(cur.fetchone()[0])
         cur.execute(
-            _page_select() + where + " ORDER BY p.path LIMIT %s",
-            [*filter_params, limit],
+            _page_select() + page_where + " ORDER BY p.path LIMIT %s",
+            [*page_params, limit + 1],
         )
         rows = cur.fetchall()
-    pages = [_page_dict(row) for row in rows]
-    return {"pages": pages, "count": len(pages), "total": total, "limit": limit}
+    truncated = len(rows) > limit
+    pages = [_page_dict(row) for row in rows[:limit]]
+    next_cursor = _encode_cursor("pages", filters, pages[-1]["path"]) if truncated else None
+    return {"pages": pages, "count": len(pages), "total": total, "limit": limit,
+            "truncated": truncated, "next_cursor": next_cursor, "pagination": PAGINATION}
 
 
 # The docs.redirects path contract (CHECK constraint and the ADD/REMOVE_REDIRECT payload schema).
@@ -415,6 +466,7 @@ REDIRECT_PATH_PATTERN = r"^[a-z0-9/_-]+\.md$"
 def list_redirects(
     to_path: str | None = Query(default=None, pattern=REDIRECT_PATH_PATTERN),
     limit: int = Query(default=500, ge=1, le=2000),
+    cursor: str | None = Query(default=None, max_length=2048, description="next_cursor from the previous page; repeat the same filters"),
     principal: Principal = Depends(require_contributor),
 ) -> dict[str, Any]:
     """Read-only view of the authored redirects (docs.redirects), one row per source path.
@@ -425,25 +477,34 @@ def list_redirects(
     whose immediate target is that page; chains are not followed. `total` is the full match
     count, so a caller can tell a truncated page from a complete one."""
     del principal
+    filters = {"to_path": to_path}
+    after = _decode_cursor(cursor, "redirects", filters)
     where, params = ("", [])
     if to_path is not None:
         where, params = " WHERE to_path = %s", [to_path]
+    page_where, page_params = where, list(params)
+    if after is not None:
+        page_where += (" AND " if page_where else " WHERE ") + "from_path > %s"
+        page_params.append(after)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT count(*) FROM docs.redirects" + where, params)
         total = int(cur.fetchone()[0])
         cur.execute(
             "SELECT from_path, to_path, revision, version, updated_at FROM docs.redirects"
-            + where + " ORDER BY from_path LIMIT %s",
-            [*params, limit],
+            + page_where + " ORDER BY from_path LIMIT %s",
+            [*page_params, limit + 1],
         )
         rows = cur.fetchall()
+    truncated = len(rows) > limit
     redirects = [
         {"from_path": r[0], "to_path": r[1], "revision": r[2], "version": int(r[3]),
          "updated_at": r[4].isoformat() if r[4] is not None else None}
-        for r in rows
+        for r in rows[:limit]
     ]
-    return {"redirects": redirects, "count": len(redirects), "total": total, "limit": limit}
+    next_cursor = _encode_cursor("redirects", filters, redirects[-1]["from_path"]) if truncated else None
+    return {"redirects": redirects, "count": len(redirects), "total": total, "limit": limit,
+            "truncated": truncated, "next_cursor": next_cursor, "pagination": PAGINATION}
 
 
 def search_snippet(content: str, query: str, radius: int = 180) -> str:
