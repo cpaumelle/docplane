@@ -449,6 +449,9 @@ def _prefix_suggestions(paths, wanted, k=8):
     return (near or sorted(depths))[:k]
 
 
+LIST_MAX_REQUESTS = 50  # bounds a prefix listing at 100,000 pages
+
+
 def tool_docplane_list(args):
     """
     List pages.
@@ -461,8 +464,8 @@ def tool_docplane_list(args):
     list, which is safe here: it is exact string matching on data the API already
     returned, with no ranking or relevance to misrepresent.
 
-    A corpus under 2000 pages fits in one call (`limit` maxes at 2000)
-    — so this costs one request, not a page-walk.
+    The listing is paged (`limit` maxes at 2000). A prefix needs the whole corpus, so it
+    follows `next_cursor`: one request under 2000 pages, a bounded walk above that.
     """
     prefix = (args.get("path_prefix") or "").strip()
     status = args.get("status", "active")
@@ -478,6 +481,30 @@ def tool_docplane_list(args):
     )
     fetched = body.get("pages") or []
     total = body.get("total")
+    if prefix:
+        # The prefix is applied client-side, so it needs the whole corpus: follow the
+        # keyset cursor, bounded, and never loop on a cursor that does not advance.
+        seen = set()
+        requests_made = 1
+        while body.get("truncated") and requests_made < LIST_MAX_REQUESTS:
+            cursor = body.get("next_cursor")
+            if not cursor or cursor in seen or not (body.get("pages") or []):
+                raise DocPlaneError(
+                    "DocPlane pagination did not advance after %d pages; refusing to apply "
+                    "path_prefix to a partial inventory." % len(fetched)
+                )
+            seen.add(cursor)
+            http_status, body, more = CLIENT.request(
+                "GET", "/api/v1/pages?" + urllib.parse.urlencode({**params, "cursor": cursor})
+            )
+            n += more
+            requests_made += 1
+            fetched = fetched + (body.get("pages") or [])
+        if body.get("truncated"):
+            raise DocPlaneError(
+                "path_prefix needs the whole corpus but it exceeds %d requests; narrow the "
+                "listing with status or workspace_key." % LIST_MAX_REQUESTS
+            )
 
     def shape(p):
         return {

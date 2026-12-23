@@ -297,3 +297,92 @@ def test_section_parser_ignores_headings_inside_fenced_code():
     real = docs_tools._explicit_section_content(CLEAN_CONTENT, "acceptance")
     assert real is not None
     assert "Current acceptance text." in real
+
+
+# --- list_docs follows keyset pagination (#56) -------------------------------
+
+def _paged_listing(pages_per_response, *, total=None, advance=True):
+    """A fake /api/v1/pages that serves `pages_per_response` batches with cursors."""
+    calls = []
+
+    def fake_request(method, path, *, body=None, idempotency_key=None):
+        calls.append(path)
+        query = dict(pair.split("=", 1) for pair in path.split("?", 1)[1].split("&"))
+        index = int(query["cursor"].removeprefix("c")) if "cursor" in query else 0
+        batch = pages_per_response[index]
+        last = index == len(pages_per_response) - 1
+        return 200, {
+            "pages": batch, "count": len(batch), "limit": int(query["limit"]),
+            "total": total if total is not None else sum(len(b) for b in pages_per_response),
+            "truncated": not last,
+            "next_cursor": None if last else ("c%d" % (index + 1) if advance else "c0"),
+        }
+
+    return fake_request, calls
+
+
+def test_list_docs_walks_every_page_of_the_inventory(monkeypatch):
+    batches = [[{"path": "a%d.md" % n} for n in range(2000)], [{"path": "b%d.md" % n} for n in range(2000)],
+               [{"path": "c%d.md" % n} for n in range(150)]]
+    fake, calls = _paged_listing(batches)
+    monkeypatch.setattr(docs_tools, "_request", fake)
+    result = _tools()["list_docs"]("archived")
+    assert len(result) == 4150 and len({p["path"] for p in result}) == 4150
+    assert len(calls) == 3 and all("status=archived" in c and "limit=2000" in c for c in calls), "filters repeat on every request"
+    assert "cursor" not in calls[0] and "cursor=c1" in calls[1] and "cursor=c2" in calls[2]
+
+
+def test_list_docs_makes_one_request_when_nothing_is_truncated(monkeypatch):
+    fake, calls = _paged_listing([[{"path": "only.md"}]])
+    monkeypatch.setattr(docs_tools, "_request", fake)
+    assert _tools()["list_docs"]() == [{"path": "only.md"}] and len(calls) == 1
+
+
+def test_list_docs_refuses_a_cursor_that_does_not_advance(monkeypatch):
+    fake, calls = _paged_listing([[{"path": "a.md"}], [{"path": "b.md"}], [{"path": "c.md"}]], advance=False)
+    monkeypatch.setattr(docs_tools, "_request", fake)
+    result = _tools()["list_docs"]()
+    assert len(result) == 1 and "did not advance" in result[0]["error"]
+    assert len(calls) <= 3, "a repeating cursor must stop the walk, not loop"
+
+
+def test_list_docs_refuses_an_empty_page_that_claims_more(monkeypatch):
+    def fake(method, path, *, body=None, idempotency_key=None):
+        return 200, {"pages": [], "total": 5, "truncated": True, "next_cursor": "c-new-%d" % len(path)}
+
+    monkeypatch.setattr(docs_tools, "_request", fake)
+    assert "did not advance" in _tools()["list_docs"]()[0]["error"]
+
+
+def test_list_docs_is_bounded(monkeypatch):
+    counter = {"n": 0}
+
+    def fake(method, path, *, body=None, idempotency_key=None):
+        counter["n"] += 1
+        return 200, {"pages": [{"path": "p%d.md" % counter["n"]}], "total": 10**6, "truncated": True,
+                     "next_cursor": "c%d" % counter["n"]}
+
+    monkeypatch.setattr(docs_tools, "_request", fake)
+    result = _tools()["list_docs"]()
+    assert counter["n"] == docs_tools.LIST_MAX_REQUESTS
+    assert "exceeded" in result[0]["error"] and len(result) == 1
+
+
+def test_list_docs_never_returns_a_partial_inventory_from_a_server_without_pagination(monkeypatch):
+    monkeypatch.setattr(docs_tools, "_request", lambda *a, **k: (200, {"pages": [{"path": "a.md"}], "total": 3}))
+    result = _tools()["list_docs"]()
+    assert len(result) == 1 and "does not support pagination" in result[0]["error"]
+
+
+def test_list_docs_surfaces_an_error_on_a_later_page(monkeypatch):
+    state = {"n": 0}
+
+    def fake(method, path, *, body=None, idempotency_key=None):
+        state["n"] += 1
+        if state["n"] == 1:
+            return 200, {"pages": [{"path": "a.md"}], "total": 2, "truncated": True, "next_cursor": "c1"}
+        return 500, {"detail": "boom"}
+
+    monkeypatch.setattr(docs_tools, "_request", fake)
+    result = _tools()["list_docs"]()
+    assert len(result) == 1 and "500" in result[0]["error"]

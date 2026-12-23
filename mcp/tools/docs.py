@@ -84,6 +84,46 @@ def _error(code: int, body) -> dict:
     return {"error": f"DocPlane API returned {code}", "detail": body}
 
 
+LIST_PAGE_SIZE = 2000        # the server's maximum page size
+LIST_MAX_REQUESTS = 50       # bounds an inventory at 100,000 pages
+
+
+def _list_all_pages(status: str) -> tuple[list[dict] | None, dict | None]:
+    """Walk GET /api/v1/pages to the end with its keyset cursor.
+
+    Bounded, and it refuses to loop: a cursor that repeats, a page that is empty yet claims
+    more, or a response with no way to continue all fail instead of returning a partial
+    inventory. Returns (pages, None) or (None, error).
+    """
+    pages: list[dict] = []
+    seen: set[str] = set()
+    cursor: str | None = None
+    for _ in range(LIST_MAX_REQUESTS):
+        params = {"status": status, "limit": LIST_PAGE_SIZE}
+        if cursor:
+            params["cursor"] = cursor
+        code, body = _request("GET", f"/api/v1/pages?{httpx.QueryParams(params)}")
+        if code != 200 or not isinstance(body, dict):
+            return None, _error(code, body)
+        batch = body.get("pages", [])
+        pages.extend(batch)
+        if "truncated" not in body:
+            # A server without pagination: complete only if nothing was cut off.
+            if int(body.get("total", len(pages))) > len(pages):
+                return None, {"error": "DocPlane returned a partial inventory and does not support pagination",
+                              "retrieved": len(pages), "total": body.get("total")}
+            return pages, None
+        if not body["truncated"]:
+            return pages, None
+        cursor = body.get("next_cursor")
+        if not cursor or cursor in seen or not batch:
+            return None, {"error": "DocPlane pagination did not advance; refusing to return a partial inventory",
+                          "retrieved": len(pages), "total": body.get("total")}
+        seen.add(cursor)
+    return None, {"error": f"inventory exceeded {LIST_MAX_REQUESTS} requests; refusing to return a partial inventory",
+                  "retrieved": len(pages)}
+
+
 def _find_path(path: str, *, include_archived: bool = True) -> dict | None:
     status = "all" if include_archived else "active"
     params = httpx.QueryParams({'status': status, 'path': path})
@@ -524,8 +564,8 @@ def register(mcp) -> None:
         """List active, archived or all canonical pages."""
         if status not in {"active", "archived", "all"}:
             return [{"error": "status must be active, archived or all"}]
-        code, body = _request("GET", f"/api/v1/pages?status={status}&limit=2000")
-        return body.get("pages", []) if code == 200 else [_error(code, body)]
+        pages, error = _list_all_pages(status)
+        return pages if error is None else [error]
 
     @mcp.tool()
     def know_classify_doc(path: str, knowledge_class: str, reason: str, idempotency_key: str = "") -> dict:

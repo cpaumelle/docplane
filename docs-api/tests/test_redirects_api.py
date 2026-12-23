@@ -127,7 +127,8 @@ def test_to_path_filter_returns_exactly_the_redirects_targeting_that_page(auth):
 @needs_db
 def test_a_valid_path_with_no_redirects_is_an_empty_set(auth):
     body = client.get(f"/api/v1/redirects?to_path=reference/redir-{RUN}-nothing.md", headers=auth).json()
-    assert body == {"redirects": [], "count": 0, "total": 0, "limit": 500}
+    assert body == {"redirects": [], "count": 0, "total": 0, "limit": 500,
+                    "truncated": False, "next_cursor": None, "pagination": "keyset-v1"}
 
 
 @needs_db
