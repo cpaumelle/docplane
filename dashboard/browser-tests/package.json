@@ -1,0 +1,12 @@
+{
+  "name": "docplane-browser-tests",
+  "private": true,
+  "type": "module",
+  "description": "Dev/CI-only browser tests for the authoring UI (#52). Never installed in a runtime image.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1"
+  }
+}
