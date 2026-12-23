@@ -8,10 +8,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import psycopg2.extras
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
 from app.access_policy import current_access_policy
-from app.agent_auth import Principal, issue_token
+from app.agent_auth import Principal, issue_token, require_authenticated
 from app.agent_models import SelfIssueRequest, SelfIssuedPrincipalToken
 from app.db import get_conn
 from app.event_store import append_event
@@ -163,10 +163,13 @@ def self_issue_agent_token(
         raise HTTPException(status_code=403, detail={"code":"FABRIC_ADMISSION_REQUIRED","message":"Private-fabric self-issuance is available only through the trusted routed front.","remedy":"Use the DocPlane hostname advertised by the deployment, not a direct docs-api port."})
 
     evidence = _request_evidence(request, admitted_source)
-    clear, digest, prefix = issue_token()
+    read_only = body is not None and body.read_only
+    clear, digest, prefix = issue_token(read_only=read_only)
     display_name = body.display_name.strip() if body is not None and body.display_name else f"fabric-agent-{prefix[-6:]}"
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=policy.self_issue_ttl_seconds)
     metadata: dict[str, Any] = {"access_profile":policy.profile,"issuance_mode":_SELF_ISSUE_MODE,**evidence}
+    if read_only:
+        metadata["read_only"] = True
     if body is not None and body.client_context:
         metadata["client_context"] = body.client_context.strip()
 
@@ -180,12 +183,12 @@ def self_issue_agent_token(
             source_limit=policy.source_limit_per_hour,
             global_limit=policy.global_limit_per_hour,
         )
-        cur.execute("""INSERT INTO docplane.principals (principal_kind, display_name, status, metadata) VALUES ('AGENT', %s, 'ACTIVE', %s) RETURNING principal_id::text""", (display_name, _json(metadata)))
+        cur.execute("""INSERT INTO docplane.principals (principal_kind, display_name, status, metadata, authorization_mode) VALUES ('AGENT', %s, 'ACTIVE', %s, %s) RETURNING principal_id::text""", (display_name, _json(metadata), "READ_ONLY" if read_only else "CONTRIBUTOR"))
         principal_id = cur.fetchone()[0]
-        cur.execute("""INSERT INTO docplane.api_tokens (principal_id, token_hash, token_prefix, description, expires_at) VALUES (%s, %s, %s, %s, %s) RETURNING token_id::text""", (principal_id,digest,prefix,"Private-fabric self-issued AGENT contributor token",expires_at))
+        cur.execute("""INSERT INTO docplane.api_tokens (principal_id, token_hash, token_prefix, description, expires_at) VALUES (%s, %s, %s, %s, %s) RETURNING token_id::text""", (principal_id,digest,prefix,"Private-fabric self-issued AGENT read-only token" if read_only else "Private-fabric self-issued AGENT contributor token",expires_at))
         token_id = cur.fetchone()[0]
-        principal = Principal(principal_id=principal_id, principal_kind="AGENT", display_name=display_name, token_id=token_id)
-        append_event(conn,event_type="AGENT_CREDENTIAL_SELF_ISSUED",channel="API",producer_id="docplane-auth-self-issue",idempotency_key=principal_id,principal=principal,client_identity=display_name,resource_type="principal",resource_id=principal_id,metadata={"access_profile":policy.profile,"expires_at":expires_at.isoformat(),"token_prefix":prefix,**evidence})
+        principal = Principal(principal_id=principal_id, principal_kind="AGENT", display_name=display_name, token_id=token_id, authorization_mode="READ_ONLY" if read_only else "CONTRIBUTOR")
+        append_event(conn,event_type="AGENT_CREDENTIAL_SELF_ISSUED",channel="API",producer_id="docplane-auth-self-issue",idempotency_key=principal_id,principal=principal,client_identity=display_name,resource_type="principal",resource_id=principal_id,metadata={"access_profile":policy.profile,"expires_at":expires_at.isoformat(),"token_prefix":prefix,"read_only":read_only,**evidence})
         conn.commit()
 
     log.info(
@@ -194,4 +197,54 @@ def self_issue_agent_token(
         evidence["source_fingerprint"][:12],
         expires_at.isoformat(),
     )
-    return SelfIssuedPrincipalToken(principal_id=principal_id,display_name=display_name,principal_kind="AGENT",token=clear,token_prefix=prefix,expires_at=expires_at,access_profile=policy.profile,issued_via="fabric_reachability")
+    return SelfIssuedPrincipalToken(principal_id=principal_id,display_name=display_name,principal_kind="AGENT",role="READ_ONLY" if read_only else "CONTRIBUTOR",authorization_mode="READ_ONLY" if read_only else "CONTRIBUTOR",token=clear,token_prefix=prefix,expires_at=expires_at,access_profile=policy.profile,issued_via="fabric_reachability")
+
+
+@router.post("/api/v1/auth/self-revoke")
+def self_revoke_token(principal: Principal = Depends(require_authenticated)) -> dict[str, Any]:
+    """Revoke the bearer token that authenticated this request, and only that token.
+
+    The token is identified from the authenticated context; the caller supplies
+    no token id. Other tokens and the principal itself are left untouched.
+    """
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE docplane.api_tokens SET revoked_at = now()
+             WHERE token_id = %s AND revoked_at IS NULL
+         RETURNING token_prefix, revoked_at
+            """,
+            (principal.token_id,),
+        )
+        row = cur.fetchone()
+        if row is None:  # raced with another revocation of the same token
+            raise HTTPException(status_code=403, detail={"code": "AUTH_PRINCIPAL_INACTIVE", "message": "principal or token is inactive"})
+        prefix, revoked_at = row
+        append_event(
+            conn,
+            event_type="AUTH_TOKEN_SELF_REVOKED",
+            channel="API",
+            producer_id="docplane-auth-self-revoke",
+            idempotency_key=principal.token_id,
+            principal=principal,
+            client_identity=principal.display_name,
+            resource_type="principal_token",
+            resource_id=principal.token_id,
+            metadata={
+                "principal_id": principal.principal_id,
+                "token_id": principal.token_id,
+                "token_prefix": prefix,
+                "authorization_mode": principal.authorization_mode,
+            },
+        )
+        conn.commit()
+    return {
+        "principal_id": principal.principal_id,
+        "token_id": principal.token_id,
+        "token_prefix": prefix,
+        "revoked_at": revoked_at,
+        "token_status": "REVOKED",
+        "principal_status": "ACTIVE",
+        "other_tokens_unaffected": True,
+    }

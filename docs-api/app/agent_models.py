@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 from app.model_models import GeneratedOwnershipPlan
 
 
@@ -84,9 +84,13 @@ class PrincipalCreate(BaseModel):
     artifact_scopes: list[PrincipalArtifactScope] | None = Field(default=None, min_length=1, max_length=32)
     # Supplying a write scope makes the principal a SCOPED_CONTRIBUTOR.
     write_scope: PrincipalWriteScope | None = None
+    # true makes the principal READ_ONLY. Omitted or false keeps the existing mode.
+    read_only: StrictBool | None = None
 
     @model_validator(mode="after")
     def scopes_require_automation(self):
+        if self.read_only is True and (self.write_scope is not None or self.artifact_scopes is not None):
+            raise ValueError("read_only cannot be combined with write_scope or artifact_scopes")
         if self.write_scope is not None and self.artifact_scopes is not None:
             raise ValueError("write_scope and artifact_scopes are mutually exclusive")
         if self.write_scope is not None and self.principal_kind not in {"AGENT", "AUTOMATION"}:
@@ -104,7 +108,8 @@ class PrincipalToken(BaseModel):
     principal_id: UUID
     display_name: str
     principal_kind: str
-    role: Literal["CONTRIBUTOR"] = "CONTRIBUTOR"
+    role: Literal["CONTRIBUTOR", "READ_ONLY"] = "CONTRIBUTOR"
+    authorization_mode: str = "CONTRIBUTOR"
     token: str
     token_prefix: str
     expires_at: datetime | None
@@ -147,6 +152,7 @@ class PrincipalTokenMetadata(BaseModel):
 
 class PrincipalTokenIssueResponse(PrincipalTokenMetadata):
     principal_id: UUID
+    read_only: bool = False
     token: str | None = None
     bearer_returned: bool
     replayed: bool
@@ -168,6 +174,11 @@ class PrincipalTokenRevokeResponse(PrincipalTokenMetadata):
 
 
 class SelfIssueRequest(BaseModel):
+    # Closed input: a misspelt ``read_only`` must be refused, never dropped, or the
+    # caller would silently receive a full contributor token.
+    model_config = ConfigDict(extra="forbid")
+
+    read_only: StrictBool = False
     display_name: str | None = Field(default=None, min_length=1, max_length=200)
     client_context: str | None = Field(default=None, min_length=1, max_length=500)
 

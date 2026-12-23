@@ -58,9 +58,15 @@ path, whatever the profile:
 - `WORK_COLLABORATOR` participants of the [addressed WORK inbox](work-inbox.md),
   limited to their granted initiatives.
 
-A self-issued token is a general contributor and can write. A client that must
-only read, such as the [`docplane-mcp-shim`](../../docplane-mcp-shim/README.md),
-gets its read-only property from its own fixed tool list, not from the token.
+A self-issued token is a general contributor and can write, unless the caller opts
+into a [read-only credential](#read-only-credentials) with `{"read_only": true}`.
+
+Opt-in read-only self-issue does **not** stop an independently authorised client
+from requesting a new contributor token: self-issue is still admitted by network
+position, so the same host can call it again without `read_only`. The restriction
+protects a credential that is handed to a client; it is not a boundary around the
+host that mints it. Keep a client's path away from the self-issue route if it must
+never hold write authority (see [Trust boundary](#trust-boundary)).
 
 ## Trust boundary
 
@@ -147,6 +153,44 @@ field) at the top level, inside `write_scope` and inside each `artifact_scopes` 
 broader principal than the operator asked for. `metadata` stays a free-form object. Bodies that use
 only the documented fields (`display_name`, `principal_kind`, `expires_at`, `metadata`,
 `artifact_scopes`, `write_scope`) are unaffected.
+
+## Read-only credentials
+
+A `READ_ONLY` principal reads everything a contributor reads and mutates nothing. Request one
+with `"read_only": true` on `POST /api/v1/bootstrap/principals` (any `principal_kind`) or on
+`POST /api/v1/auth/self-issue` (private-fabric profile; the token keeps the mandatory expiry).
+Omitting the field, or sending `false`, keeps the existing behaviour.
+
+- **Closed input.** `read_only` must be a JSON boolean. Unknown fields, strings and numbers are
+  `422`, and so is `read_only: true` combined with `write_scope` or `artifact_scopes`. The
+  self-issue body is closed too: a misspelt `read_onyl` is refused and mints nothing, rather
+  than silently issuing a contributor.
+- **Enforcement.** The central bearer dependency refuses every method except `GET`, `HEAD` and
+  `OPTIONS` with `403 PRINCIPAL_READ_ONLY`, before any route code runs, so WORK, MODEL, OBSERVE,
+  publication, reorganisation, verification, events and the dashboard APIs are covered together.
+  No `POST`, `PUT`, `PATCH` or `DELETE` route is a pure read: change validation and plan analysis
+  persist receipts, so they are refused as well. The only write a read-only credential may make is
+  its own revocation, plus the `last_used_at` accounting every authenticated request performs.
+- **Description.** `/api/v1/me` and `/api/v1/capabilities` report `role` and `authorization_mode`
+  `READ_ONLY`, `read_only: true`, and `author`, `publish`, `rollback` and `events.append` as false.
+  Issuance responses carry the same `role` and `authorization_mode`.
+- **Self-revocation.** `POST /api/v1/auth/self-revoke` (any valid token, no body) revokes the token
+  that authenticated the request and nothing else: the caller supplies no token id, other tokens of
+  the principal keep working, and the principal stays `ACTIVE`. The next request with the revoked
+  token is `403 AUTH_PRINCIPAL_INACTIVE`. An `AUTH_TOKEN_SELF_REVOKED` event records principal, token id
+  and prefix, never credential material. Bootstrap revocation of a principal or token is unchanged.
+
+### Rolling back past READ_ONLY
+
+Migration `024` only widens the `authorization_mode` check, so a rollback restores the previous
+image and leaves the schema. Code from before this feature treats an unknown mode as a full
+contributor, which is the hazard described under [Rolling back the image](#rolling-back-the-image).
+READ_ONLY avoids it by construction: a read-only token is stored under a domain-separated digest
+(`sha256("docplane-read-only-credential-v1:" + token)`), and previous code looks tokens up by plain
+`sha256(token)`. It finds nothing and answers `401 AUTH_TOKEN_INVALID`, so no suspension step is
+needed. Current code also refuses a digest that disagrees with the principal's mode in either
+direction, so a read-only principal can never hold a token the previous code would accept. Every
+token issued for a `READ_ONLY` principal, by either route, uses the separated digest.
 
 ### Rolling back the image
 

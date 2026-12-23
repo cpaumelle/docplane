@@ -237,6 +237,8 @@ def test_collaborator_cannot_mutate_other_routes(setup):
     initiative, ids, headers = setup
     allowed = {
         ("POST", "/api/v1/auth/self-issue"),
+        # Any valid token, a collaborator's included, may revoke itself and only itself.
+        ("POST", "/api/v1/auth/self-revoke"),
         ("POST", "/api/v1/bootstrap/principals"),
         ("POST", "/api/v1/bootstrap/principals/{principal_id}/revoke"),
         ("POST", "/api/v1/bootstrap/principals/{principal_id}/tokens"),
