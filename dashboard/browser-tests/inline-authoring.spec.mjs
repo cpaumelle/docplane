@@ -187,6 +187,7 @@ test("D. stale revision is refused, unpublished Markdown survives, manual rebase
   await tabTo(page, toolbarButton(page, "publish"));
   await page.keyboard.press("Enter");
   const dialog = page.getByRole("dialog", { name: "Review and publish" });
+  await expect(dialog.getByLabel("Purpose")).toBeFocused();   // the dialog loads its diff first; type only once it is ready
   await page.keyboard.type("Attempt on a stale revision");
   await tabTo(page, dialog.getByRole("button", { name: "Publish" }));
   await page.keyboard.press("Enter");
@@ -223,7 +224,7 @@ test("D. stale revision is refused, unpublished Markdown survives, manual rebase
   await page.keyboard.press("Escape");
   await tabTo(page, toolbarButton(page, "publish"));
   await page.keyboard.press("Enter");
-  await expect(dialog).toBeVisible();
+  await expect(dialog.getByLabel("Purpose")).toBeFocused();
   await page.keyboard.type("Rebased on the latest revision");
   await tabTo(page, dialog.getByRole("button", { name: "Publish" }));
   await page.keyboard.press("Enter");
