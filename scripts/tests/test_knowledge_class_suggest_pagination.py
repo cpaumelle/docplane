@@ -1,16 +1,43 @@
 """knowledge_class_suggest must classify the whole inventory or refuse (#56)."""
 import importlib.util
 import sys
+import types
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SCRIPTS))
-spec = importlib.util.spec_from_file_location("knowledge_class_suggest_under_test", SCRIPTS / "knowledge_class_suggest.py")
-suggest = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(suggest)
+
+
+def _load():
+    """Load the script without its database client.
+
+    The script imports schema_catalogue, which needs psycopg2; this test exercises only
+    the pagination walk, and the secret-file-contract workflow installs pytest alone. A
+    stand-in module is present only while the script loads and is then removed, so it
+    can never shadow the real one for another test.
+    """
+    sys.path.insert(0, str(SCRIPTS))
+    stand_in = types.ModuleType("schema_catalogue")
+    stand_in.ApiError = type("ApiError", (Exception,), {})
+    stand_in.Client = object
+    previous = sys.modules.get("schema_catalogue")
+    sys.modules["schema_catalogue"] = stand_in
+    try:
+        spec = importlib.util.spec_from_file_location("knowledge_class_suggest_under_test", SCRIPTS / "knowledge_class_suggest.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if previous is None:
+            sys.modules.pop("schema_catalogue", None)
+        else:
+            sys.modules["schema_catalogue"] = previous
+        sys.path.remove(str(SCRIPTS))
+
+
+suggest = _load()
 
 
 class FakeClient:
