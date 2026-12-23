@@ -20,10 +20,10 @@
       <span class="navlink navlink--active" title="Authoring dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>Dashboard</span>
     </nav>
     <div class="connect" id="auth-presentation">
-      <span id="auth-status" data-state="bootstrapping">Connecting…</span>
+      <span id="auth-status" role="status" data-state="bootstrapping">Connecting…</span>
       <details id="auth-fallback">
         <summary>Use existing token</summary>
-        <div class="token-connect"><input id="token" type="password" placeholder="Contributor bearer token"><button id="connect">Connect</button></div>
+        <div class="token-connect"><input id="token" type="password" aria-label="Contributor bearer token" placeholder="Contributor bearer token"><button id="connect">Connect</button></div>
         <p id="auth-guidance"></p>
       </details>
     </div>
@@ -216,7 +216,7 @@
       </section>
 
       <section id="view-authoring" class="view">
-        <div class="heading"><div><h1>Author and publish</h1><p>Every approved principal is a contributor. Exact revisions and version history protect concurrent work.</p></div><span id="authoring-status" class="status">Select a page</span></div>
+        <div class="heading"><div><h1>Author and publish</h1><p>Every approved principal is a contributor. Exact revisions and version history protect concurrent work.</p></div><span id="authoring-status" class="status" role="status">Select a page</span></div>
         <div class="grid two">
           <article class="panel"><h2>Find content</h2><label>Search<input id="authoring-query" placeholder="Title, path or content"></label><button id="authoring-search">Search</button><div id="authoring-results" class="list muted">Search before editing.</div></article>
           <article class="panel"><h2>Selected page</h2><strong id="authoring-page-title">None</strong><p id="authoring-page-meta" class="muted"></p><label>Knowledge class<select id="authoring-knowledge-class" disabled><option value="">(unclassified)</option><option>ARCHITECTURE</option><option>OPERATION</option><option>REFERENCE</option><option>POLICY</option><option>DECISION</option><option>EVIDENCE</option><option>DESIGN</option><option>WORK_NOTE</option></select></label><div id="authoring-outline" class="list"></div></article>

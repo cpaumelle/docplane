@@ -4,3 +4,4 @@ static/editor.bundle.js.map
 __pycache__
 **/__pycache__
 .pytest_cache
+browser-tests

@@ -82,12 +82,16 @@ async function api(path, options = {}) {
   return payload;
 }
 
+let dialogCounter = 0;
+
 function dialogShell(className, title) {
   const dialog = document.createElement("dialog");
   dialog.className = `dp-inline-dialog ${className}`;
+  const headingId = `dp-inline-dialog-title-${++dialogCounter}`;
+  dialog.setAttribute("aria-labelledby", headingId);
   dialog.innerHTML = `
     <form method="dialog" class="dp-inline-dialog__panel">
-      <header><h2>${escapeHtml(title)}</h2></header>
+      <header><h2 id="${headingId}">${escapeHtml(title)}</h2></header>
       <div class="dp-inline-dialog__body"></div>
       <footer class="dp-inline-dialog__actions"></footer>
     </form>`;
@@ -238,11 +242,12 @@ function createToolbar(page) {
       <strong>Editing</strong>
       <span>${escapeHtml(page.title)}</span>
       <small>v${Number(page.version) || "?"}</small>
+      <small class="dp-inline-toolbar__hint">Esc in the editor returns to these controls</small>
     </div>
     <div class="dp-inline-toolbar__status" role="status">Visual editing mode</div>
     <div class="dp-inline-toolbar__actions">
-      <button type="button" data-action="visual" class="active">Visual</button>
-      <button type="button" data-action="source">Source</button>
+      <button type="button" data-action="visual" class="active" aria-pressed="true">Visual</button>
+      <button type="button" data-action="source" aria-pressed="false">Source</button>
       <button type="button" data-action="cancel">Cancel</button>
       <button type="button" data-action="publish" class="primary">Publish</button>
     </div>`;
@@ -353,6 +358,8 @@ async function start(options = {}) {
       editor.changeMode(next, true);
       visual.classList.toggle("active", next === "wysiwyg");
       source.classList.toggle("active", next === "markdown");
+      visual.setAttribute("aria-pressed", String(next === "wysiwyg"));
+      source.setAttribute("aria-pressed", String(next === "markdown"));
       status.textContent = next === "wysiwyg" ? "Visual editing mode" : "Markdown source mode";
       editor.focus();
     }
@@ -363,8 +370,18 @@ async function start(options = {}) {
       article.classList.remove("dp-inline-editing");
       delete article.dataset.docplaneEditing;
       window.scrollTo({ top: originalScroll });
-      if (pencil) pencil.disabled = false;
+      if (pencil) {
+        pencil.disabled = false;
+        pencil.focus();
+      }
     }
+
+    // The Markdown editor keeps Tab for indentation, so Escape is the keyboard way back to the toolbar.
+    mount.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      (source.classList.contains("active") ? source : visual).focus();
+    }, true);
 
     visual.addEventListener("click", () => mode("wysiwyg"));
     source.addEventListener("click", () => mode("markdown"));
@@ -411,6 +428,8 @@ async function start(options = {}) {
         }
       } finally {
         publish.disabled = false;
+        // The control was disabled while the dialog was open, so the browser cannot return focus to it.
+        publish.focus();
       }
     });
 
@@ -418,7 +437,10 @@ async function start(options = {}) {
     editor.focus();
   } catch (error) {
     if (error.message !== "Editing cancelled") window.alert(error.message);
-    if (pencil) pencil.disabled = false;
+    if (pencil) {
+      pencil.disabled = false;
+      pencil.focus();
+    }
   }
 }
 
