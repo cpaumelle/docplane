@@ -17,7 +17,7 @@ from app.agent_auth import (
     ACTIVE_STATUSES,
     Principal,
     issue_token,
-    require_bootstrap_token,
+    require_bootstrap,
     require_contributor,
 )
 from app.agent_models import (
@@ -235,9 +235,8 @@ def get_principal(principal_id: UUID, principal: Principal = Depends(require_con
 @router.post("/api/v1/bootstrap/principals", response_model=PrincipalToken, status_code=201)
 def create_principal(
     request: PrincipalCreate,
-    bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
+    _bootstrap: None = Depends(require_bootstrap),
 ) -> PrincipalToken:
-    require_bootstrap_token(bootstrap_token)
     read_only = request.read_only
     clear, digest, prefix = issue_token()
     with get_conn() as conn:
@@ -320,9 +319,8 @@ def create_principal(
 @router.post("/api/v1/bootstrap/principals/{principal_id}/revoke")
 def revoke_principal(
     principal_id: UUID,
-    bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
+    _bootstrap: None = Depends(require_bootstrap),
 ) -> dict[str, Any]:
-    require_bootstrap_token(bootstrap_token)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -400,9 +398,8 @@ def issue_principal_token(
     principal_id: UUID,
     request: PrincipalTokenIssue,
     idempotency_key: str = Header(alias="Idempotency-Key"),
-    bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
+    _bootstrap: None = Depends(require_bootstrap),
 ) -> PrincipalTokenIssueResponse:
-    require_bootstrap_token(bootstrap_token)
     key = _idempotency(idempotency_key)
     payload = {
         "route": "bootstrap-principal-token-issue",
@@ -483,9 +480,8 @@ def issue_principal_token(
 def list_principal_tokens(
     principal_id: UUID,
     limit: int = Query(default=100, ge=1, le=200),
-    bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
+    _bootstrap: None = Depends(require_bootstrap),
 ) -> dict[str, Any]:
-    require_bootstrap_token(bootstrap_token)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -525,9 +521,8 @@ def revoke_principal_token(
     principal_id: UUID,
     token_id: UUID,
     idempotency_key: str = Header(alias="Idempotency-Key"),
-    bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
+    _bootstrap: None = Depends(require_bootstrap),
 ) -> PrincipalTokenRevokeResponse:
-    require_bootstrap_token(bootstrap_token)
     key = _idempotency(idempotency_key)
     payload = {
         "route": "bootstrap-principal-token-revoke",

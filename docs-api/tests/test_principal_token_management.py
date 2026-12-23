@@ -196,7 +196,7 @@ def test_bootstrap_authority_principal_state_expiry_and_token_ownership():
         headers={**contributor, "Idempotency-Key": _key()},
     )
     assert denied.status_code == 403
-    assert denied.json()["detail"]["code"] == "BOOTSTRAP_TOKEN_INVALID"
+    assert denied.json()["detail"]["code"] == "BOOTSTRAP_TOKEN_REQUIRED"
     denied_list = client.get(f"/api/v1/bootstrap/principals/{principal_id}/tokens", headers=contributor)
     assert denied_list.status_code == 403
 

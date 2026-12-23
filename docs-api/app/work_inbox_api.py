@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.agent_auth import Principal, authenticate, issue_token, require_bootstrap_token
+from app.agent_auth import Principal, authenticate, issue_token, require_bootstrap
 from app.db import get_conn
 from app.inbox_secrets import InboxSecretError, read_secret, read_key_directory
 from app.event_store import append_event
@@ -95,14 +95,13 @@ _signature = message_context.envelope_signature
 @router.post("/api/v1/bootstrap/work-participant-identities", status_code=201)
 def create_participant_identity(request: Participant,
                                 idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-                                bootstrap: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token")):
+                                _bootstrap: None = Depends(require_bootstrap)):
     """Create only a principal. Issue its first token through governed capture.
 
     The receipt contains no credential, so a lost response can be replayed
     without generating an orphan bearer. The existing idempotent token-issue
     endpoint and SecretHandle rotation adapter then own credential capture.
     """
-    require_bootstrap_token(bootstrap)
     key = _activity_key(idempotency_key)
     if not request.display_name.strip() or request.expires_at is not None:
         raise HTTPException(status_code=422, detail={"code": "PARTICIPANT_IDENTITY_INVALID"})
@@ -135,8 +134,7 @@ def create_participant_identity(request: Participant,
 
 
 @router.post("/api/v1/bootstrap/work-participants", status_code=201)
-def create_participant(request: Participant, bootstrap: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token")):
-    require_bootstrap_token(bootstrap)
+def create_participant(request: Participant, _bootstrap: None = Depends(require_bootstrap)):
     if not request.display_name.strip():
         raise HTTPException(status_code=422, detail={"code": "PARTICIPANT_INVALID"})
     expires_at = request.expires_at or (datetime.now(timezone.utc) + timedelta(days=90))
@@ -155,8 +153,7 @@ def create_participant(request: Participant, bootstrap: str | None = Header(defa
 
 @router.put("/api/v1/bootstrap/work-grants/{initiative_id}/{principal_id}")
 def put_grant(initiative_id: UUID, principal_id: UUID, request: Grant,
-              bootstrap: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token")):
-    require_bootstrap_token(bootstrap)
+              _bootstrap: None = Depends(require_bootstrap)):
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM docplane.principals WHERE principal_id=%s AND authorization_mode='WORK_COLLABORATOR' AND status='ACTIVE'", (str(principal_id),))
@@ -175,8 +172,7 @@ def put_grant(initiative_id: UUID, principal_id: UUID, request: Grant,
 
 
 @router.delete("/api/v1/bootstrap/work-grants/{initiative_id}/{principal_id}")
-def revoke_grant(initiative_id: UUID, principal_id: UUID, bootstrap: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token")):
-    require_bootstrap_token(bootstrap)
+def revoke_grant(initiative_id: UUID, principal_id: UUID, _bootstrap: None = Depends(require_bootstrap)):
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("UPDATE work.collaboration_grants SET revoked_at=now() WHERE initiative_id=%s AND principal_id=%s", (str(initiative_id), str(principal_id)))

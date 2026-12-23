@@ -87,11 +87,11 @@ def test_model_mutations_declare_required_idempotency_header():
 
     custody = schema["paths"]["/api/v1/bootstrap/model/artifacts/{artifact_id}/reassign-custody"]["post"]
     names = {item["name"] for item in custody.get("parameters", [])}
-    assert {"Idempotency-Key", "X-DocPlane-Bootstrap-Token"} <= names
+    assert "Idempotency-Key" in names and custody["security"] == [{"DocPlaneBootstrapToken": []}]
 
     contract = schema["paths"]["/api/v1/bootstrap/model/artifacts/{artifact_id}/execution-contract"]["put"]
     names = {item["name"] for item in contract.get("parameters", [])}
-    assert {"Idempotency-Key", "X-DocPlane-Bootstrap-Token"} <= names
+    assert "Idempotency-Key" in names and contract["security"] == [{"DocPlaneBootstrapToken": []}]
 
 
 def test_projection_contract_and_exact_set_models_are_explicit():

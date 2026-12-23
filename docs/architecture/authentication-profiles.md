@@ -12,6 +12,7 @@ Use `DOCPLANE_ACCESS_PROFILE=managed` for public, Internet-reachable, partner-fa
 - `POST /api/v1/auth/self-issue` returns 404.
 - An operator issues named HUMAN, AGENT, or AUTOMATION credentials through the bootstrap administration path.
 - The bootstrap credential remains operator-only and is never exposed through discovery.
+- Every bootstrap operation (eleven: principal and token administration, model custody and execution-contract bootstrap, WORK participant and grant administration) shares one OpenAPI security scheme, `DocPlaneBootstrapToken`, an API key in the `X-DocPlane-Bootstrap-Token` header, and one dependency (`require_bootstrap`). Bootstrap operations do not accept a bearer credential. Responses keep HTTP 403 and are distinguished by code: `BOOTSTRAP_TOKEN_REQUIRED` when the header is absent, `BOOTSTRAP_TOKEN_INVALID` when it does not match; `503 BOOTSTRAP_DISABLED` when no bootstrap token is configured.
 - `/.well-known/docplane.json` reports `self_service: false` and the operator-issued procedure.
 
 This is the repository default. An adopter must make an explicit deployment decision before enabling network-position admission.

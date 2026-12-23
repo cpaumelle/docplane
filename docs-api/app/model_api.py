@@ -11,7 +11,7 @@ import psycopg2.extras
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 
-from app.agent_auth import Principal, require_bootstrap_token, require_contributor
+from app.agent_auth import Principal, require_bootstrap, require_contributor
 from app.db import get_conn
 from app.event_store import append_event
 from app.mutation_receipts import load_receipt, receipt_digest, save_receipt
@@ -911,7 +911,7 @@ def reassign_artifact_custody(
     artifact_id: UUID,
     request: ArtifactCustodyReassign,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
+    _bootstrap: None = Depends(require_bootstrap),
 ) -> dict[str, Any]:
     """Break-glass transfer of a live generated-artifact declaration.
 
@@ -919,7 +919,6 @@ def reassign_artifact_custody(
     retirement/regeneration custody to another active AUTOMATION principal.
     The bootstrap surface is used because the original principal may be lost.
     """
-    require_bootstrap_token(bootstrap_token)
     key = _key(idempotency_key)
     payload = {"route": "artifact-reassign-custody", "artifact_id": str(artifact_id), **request.model_dump(mode="json")}
     digest = receipt_digest(payload)
@@ -997,7 +996,7 @@ def bootstrap_set_artifact_execution_contract(
     artifact_id: UUID,
     request: ArtifactExecutionContractBootstrapSet,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    bootstrap_token: str | None = Header(default=None, alias="X-DocPlane-Bootstrap-Token"),
+    _bootstrap: None = Depends(require_bootstrap),
 ) -> dict[str, Any]:
     """Operator-authority execution contract for a declared generated artifact.
 
@@ -1008,7 +1007,6 @@ def bootstrap_set_artifact_execution_contract(
     (on whose behalf it acts; the columns are principal-typed) and records the bootstrap authority,
     the previous contract and the purpose in an append-only audit event.
     """
-    require_bootstrap_token(bootstrap_token)
     key = _key(idempotency_key)
     payload = {"route": "artifact-execution-contract-bootstrap-set", "artifact_id": str(artifact_id), **request.model_dump(mode="json")}
     digest = receipt_digest(payload)
