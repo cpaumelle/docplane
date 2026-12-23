@@ -39,6 +39,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -243,8 +244,21 @@ def _pages_from_dir(directory: Path) -> list[dict[str, Any]]:
 
 
 def _pages_from_api(client: Client) -> list[dict[str, Any]]:
-    listing = client.call("GET", "/api/v1/pages?status=active&limit=2000")
-    pages = listing.get("pages", [])
+    pages: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    query = "status=active&limit=2000"
+    for _ in range(50):  # bounded: 100,000 pages
+        listing = client.call("GET", f"/api/v1/pages?{query}")
+        pages.extend(listing.get("pages", []))
+        if not listing.get("truncated"):
+            break
+        cursor = listing.get("next_cursor")
+        if not cursor or cursor in seen or not listing.get("pages"):
+            raise SystemExit("page listing did not advance; refusing to classify a partial inventory")
+        seen.add(cursor)
+        query = f"status=active&limit=2000&cursor={urllib.parse.quote(cursor, safe='')}"
+    else:
+        raise SystemExit("page inventory exceeded 50 requests; refusing to classify a partial inventory")
     # Content is fetched only for pages that need a proposal or a conflict
     # check: the unclassified, plus the classified (for tier-1 disagreement).
     # The list endpoint strips content, so this is one detail call per page —
